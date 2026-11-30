@@ -55,7 +55,7 @@ mypy must report. Read a case file to see what the plugin allows and refuses.
 | Library terms: `ls.Print` (forwards its item), `ls.Stop` (sink) | `library_terms.py` | ✅ supported |
 | Parallel `A \| B`: fan-out, product consumed by name, `name=`, duplicate names rejected | `parallel_fanout.py` | ✅ supported |
 | Branches that are pipelines `Src * (A * SA \| B * SB)` | `parallel_branches.py` | ✅ supported |
-| `ls.MergeToSingleStream` after a fan-out | `merge.py` | ❌ xfail: rejected until the Merge rule is implemented (option C) |
+| `ls.MergeToSingleStream`: `combine=True` flattens the product, key collisions rejected; without `combine` it forwards the product | `merge.py` | ✅ supported |
 | Generic terms `XtoY_Gen[T]` | `generics.py` | ❌ xfail: type variables not resolved |
 
 ### Typing rules
@@ -129,8 +129,8 @@ of `A` and `B`, because a `Circuit` keeps its own $\beta$.
 ```
 
 `Print` forwards the item it receives (after `A | B`, the product) as one stream named after
-itself. Nothing may follow `Stop`. Other library terms (`Flatten`, `AddIndex`,
-`DataItemFilter`, ...) have no rule yet and are rejected as untyped.
+itself. Nothing may follow `Stop`. `MergeToSingleStream` has its own rule below. Other library terms (`Flatten`,
+`AddIndex`, `DataItemFilter`, ...) have no rule yet and are rejected as untyped.
 
 #### Parallel composition (`parallel_fanout.py`) ✅
 
@@ -147,16 +147,23 @@ error, as logicsponge raises `ValueError` when building such a circuit. For exam
 `{"Double": IntMsg, "Negate": IntMsg}`: plugging `Double()` directly is rejected (it would raise
 `KeyError` at runtime).
 
-#### Planned
-
-**Merge (`merge.py`, option C).** With `combine=True`, `MergeToSingleStream` flattens the
-product into one record. $\oplus$ is record concatenation; on a key collision the right-most
-branch wins at runtime, so the plugin should reject overlapping keys. Without `combine` (or on a
-single stream) it forwards the item unchanged.
+#### Merge (`merge.py`) ✅
 
 ```math
-\frac{X : \alpha \Rightarrow \lbrace n_1 : \tau_1, \dots, n_k : \tau_k \rbrace}{X * \mathtt{MergeToSingleStream}(\mathtt{combine{=}True}) \;:\; \alpha \Rightarrow \lbrace n_{\mathtt{M}} : \tau_1 \oplus \dots \oplus \tau_k \rbrace}\;(\mathrm{Merge})
+\frac{X : \alpha \Rightarrow M \qquad \mathrm{in}(M) = \lbrace n_1 : \tau_1, \dots, n_k : \tau_k \rbrace \qquad \mathrm{dom}(\tau_i) \cap \mathrm{dom}(\tau_j) = \emptyset\ (i \neq j)}{X * \mathtt{MergeToSingleStream}(\mathtt{combine{=}True}) \;:\; \alpha \Rightarrow \lbrace n_{\mathtt{M}} : \tau_1 \oplus \dots \oplus \tau_k \rbrace}\;(\mathrm{Merge})
+\qquad\qquad
+\frac{X : \alpha \Rightarrow M}{X * \mathtt{MergeToSingleStream}() \;:\; \alpha \Rightarrow \lbrace n_{\mathtt{M}} : \mathrm{in}(M) \rbrace}\;(\mathrm{Merge\text{-}Id})
 ```
+
+$\oplus$ is record concatenation. At runtime `combine=True` flattens every field of the item
+that is itself a record, the right-most branch winning on a key collision: the plugin rejects
+overlapping keys instead of modelling the silent overwrite. The rule applies to the *item*, not
+to the number of streams, so `(A | B) * Print() * MergeToSingleStream(combine=True)` is typed
+like the version without `Print` (checked at runtime). On a single stream (an item without nested
+records) `combine=True` forwards the item (`Merge-Id`). `combine=` must be a literal `True` /
+`False`; an item mixing records and plain values is rejected.
+
+#### Planned
 
 **Generics (`generics.py`).** Explicit instantiation substitutes the type variable; without an
 explicit argument, $\rho$ would be inferred from the left operand by solving

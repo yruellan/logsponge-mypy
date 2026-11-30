@@ -21,6 +21,7 @@ from mypy.nodes import (
     Decorator,
     Expression,
     MypyFile,
+    NameExpr,
     StrExpr,
     TypeAlias,
     TypeInfo,
@@ -52,7 +53,7 @@ CIRCUIT = f"{CIRCUIT_MODULE}.Circuit"
 # Library terms with a fixed typing behaviour.
 IDENTITY = {f"{LS}.Print"}  # passes its input item through unchanged
 SINK = {f"{LS}.Stop"}  # consumes anything, produces no stream
-UNSUPPORTED = {f"{LS}.MergeToSingleStream"}  # planned (option C)
+MERGE = {f"{LS}.MergeToSingleStream"}  # flattens a product when combine=True
 
 DEBUG = bool(os.environ.get("LOGSPONGE_DEBUG"))
 
@@ -135,13 +136,9 @@ class StreamPlugin(Plugin):
                 out: dict[str, MypyType] = {name: item}
             elif fullname in SINK:
                 out = {}
-            elif fullname in UNSUPPORTED and len(left.out) > 1:
-                raise StreamError(
-                    f"Unsupported composition: '{rhs.type.name}' after a parallel composition "
-                    "is not supported yet."
-                )
-            elif fullname in UNSUPPORTED:
-                out = {name: item}  # MergeToSingleStream on a single stream is the identity
+            elif fullname in MERGE:
+                combine = literal_bool_kwarg(rhs_e, "combine", default=False)
+                out = {name: merge_item(ctx, item) if combine else item}
             else:
                 right = self.signature(ctx, rhs, rhs_e)
                 if isinstance(right.inp, NoneType):
@@ -208,7 +205,7 @@ class StreamPlugin(Plugin):
             return Sig(inp, dict(out.items))
 
         name = self.term_name(ctx, t, expr)
-        if info.fullname in IDENTITY | UNSUPPORTED:
+        if info.fullname in IDENTITY | MERGE:
             return Sig(AnyType(TypeOfAny.special_form), {name: AnyType(TypeOfAny.special_form)})
         if info.fullname in SINK:
             return Sig(AnyType(TypeOfAny.special_form), {})
@@ -297,6 +294,48 @@ def in_type(ctx: MethodContext, out: dict[str, MypyType]) -> MypyType:
     if len(out) == 1:
         return next(iter(out.values()))
     return make_record(ctx, out)
+
+
+def literal_bool_kwarg(expr: Expression | None, kwarg: str, default: bool) -> bool:
+    """Value of a keyword argument written as a literal True / False in a constructor call."""
+    if not isinstance(expr, CallExpr):
+        return default
+    for arg_name, arg in zip(expr.arg_names, expr.args):
+        if arg_name == kwarg:
+            if isinstance(arg, NameExpr) and arg.fullname in ("builtins.True", "builtins.False"):
+                return arg.fullname == "builtins.True"
+            raise StreamError(f"'{kwarg}=' must be a literal True or False for the plugin to type the stream.")
+    return default
+
+
+def merge_item(ctx: MethodContext, item: MypyType) -> MypyType:
+    """Rule Merge: MergeToSingleStream(combine=True) concatenates the records of a product.
+
+    At runtime it flattens every field that is itself a DataItem (one per input stream) into one
+    dict, the right-most stream winning on a key collision; an item without nested records is
+    forwarded unchanged.
+    """
+    p = get_proper_type(item)
+    if isinstance(p, AnyType) or not isinstance(p, TypedDictType):
+        return item
+    fields = {k: get_proper_type(v) for k, v in p.items.items()}
+    nested = [k for k, v in fields.items() if isinstance(v, TypedDictType)]
+    if not nested:
+        return item  # a single stream: identity
+    if len(nested) != len(fields):
+        raise StreamError("Unsupported composition: MergeToSingleStream(combine=True) on an item mixing records and plain values.")
+    merged: dict[str, MypyType] = {}
+    origin: dict[str, str] = {}
+    for stream, rec in fields.items():
+        assert isinstance(rec, TypedDictType)
+        for key, typ in rec.items.items():
+            if key in merged:
+                raise StreamError(
+                    f"Stream mismatch: MergeToSingleStream(combine=True) would overwrite key '{key}' "
+                    f"from stream '{origin[key]}' with stream '{stream}'; rename one of them."
+                )
+            merged[key], origin[key] = typ, stream
+    return make_record(ctx, merged)
 
 
 def meet(a: ProperType, b: ProperType) -> ProperType:

@@ -8,7 +8,7 @@ from mypy.plugin import Plugin, MethodContext
 from mypy.types import (
     Type as MypyType, Instance, TypeVarType,
     AnyType, TypeOfAny, TypeType, CallableType, TypedDictType,
-    get_proper_type,
+    UnionType, get_proper_type,
 )
 from mypy.nodes import TypeInfo, Var, TypeAlias, Decorator
 from mypy.subtypes import is_subtype
@@ -54,23 +54,81 @@ class StreamPlugin(Plugin):
             return None
             
         if fullname.endswith(".__mul__"):
-            return self.check_stream_compatibility
+            return self.analyze_composition
+        if fullname.endswith(".__or__"):
+            return self.analyze_parallel
         return None
     
-    def check_stream_compatibility(self, ctx: MethodContext) -> MypyType:
+    def analyze_parallel(self, ctx: MethodContext) -> MypyType:
         """
-        Logic to check if LHS output matches RHS input.
+        Hook for the '|' operator (parallel composition).
+        Returns a Union of the LHS and RHS types, effectively modeling 
+        the result as a group of parallel streams.
         """
         lhs_type = ctx.type
         if not ctx.arg_types or not ctx.arg_types[0]:
             return ctx.default_return_type
-        rhs_type = ctx.arg_types[0][0] 
+        rhs_type = ctx.arg_types[0][0]
+        
+        # We simply unite the types. Subsequent '*' operations will need to 
+        # check compatibility against every member of this union.
+        return UnionType.make_union([lhs_type, rhs_type])
+
+    def analyze_composition(self, ctx: MethodContext) -> MypyType:
+        """
+        Hook for the '*' operator (stream composition).
+        Checks if LHS can feed into RHS. Handles cases where LHS or RHS
+        are Unions (created by '|' or branching) by verifying all combinations.
+        """
+        lhs_type = ctx.type
+        if not ctx.arg_types or not ctx.arg_types[0]:
+            return ctx.default_return_type
+        rhs_type = ctx.arg_types[0][0]
+
+        # Helper to flatten nested Unions into a list of Instances
+        def get_instances(t: MypyType) -> list[Instance]:
+            t = get_proper_type(t)
+            if isinstance(t, Instance):
+                return [t]
+            if isinstance(t, UnionType):
+                res = []
+                for item in t.items:
+                    res.extend(get_instances(item))
+                return res
+            return []
+
+        # If either side is Any, we cannot strictly check, so we pass.
+        if isinstance(get_proper_type(lhs_type), AnyType) or isinstance(get_proper_type(rhs_type), AnyType):
+            return rhs_type
+
+        lhs_instances = get_instances(lhs_type)
+        rhs_instances = get_instances(rhs_type)
+
+        # If we can't analyze the types (e.g. they aren't Instances or Unions), fallback.
+        if not lhs_instances or not rhs_instances:
+            return ctx.default_return_type
+
+        # Cartesian Product Check:
+        # If LHS is (A | B) and RHS is C, we must ensure A->C is valid AND B->C is valid.
+        # If LHS is A and RHS is (C | D), we must ensure A->C is valid AND A->D is valid.
+        results = []
+        for lhs in lhs_instances:
+            for rhs in rhs_instances:
+                # Check this specific pair
+                res = self.check_pair_compatibility(ctx, lhs, rhs)
+                results.append(res)
+        
+        # Return the union of all resulting types. 
+        # E.g. (A | B) * C  -> Union[Result(A*C), Result(B*C)]
+        return UnionType.make_union(results)
+    
+    def check_pair_compatibility(self, ctx: MethodContext, lhs_type: Instance, rhs_type: Instance) -> MypyType:
+        """
+        Logic to check if a specific LHS Instance matches a specific RHS Instance.
+        Refactored from original check_stream_compatibility to accept explicit types.
+        """
 
         print(f"\nAnalyzing stream {lhs_type} * {rhs_type}")
-
-        # We only care if both sides are Instances (classes)
-        if not isinstance(lhs_type, Instance) or not isinstance(rhs_type, Instance):
-            return ctx.default_return_type
         
         class Behavior(Enum):
             SOURCE = auto()
@@ -206,9 +264,10 @@ class StreamPlugin(Plugin):
             sym = base.get(attr_name)
             if sym:
                 break
-                
+
         if not sym or not sym.node:
             # Debug tip: If this hits, the line 'Output = ...' is missing from your python code.
+            print(f"\tNo '{attr_name}' attribute found in {type_info.name}")
             return None
 
         node = sym.node

@@ -378,7 +378,6 @@ dependencies = [
     { name = "logicsponge" },
     { name = "logicsponge-core" },
     { name = "mypy" },
-    { name = "pytest" },
     { name = "ruff" },
 ]
 
@@ -392,7 +391,6 @@ requires-dist = [
     { name = "logicsponge", specifier = "==0.0.9" },
     { name = "logicsponge-core", specifier = ">=0.0.18" },
     { name = "mypy", specifier = ">=1.19.0" },
-    { name = "pytest", specifier = ">=9.0.2" },
     { name = "ruff", specifier = ">=0.14.8" },
 ]
 

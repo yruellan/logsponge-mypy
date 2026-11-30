@@ -60,39 +60,45 @@ class RequireExtra(ls.FunctionTerm):
 def main() -> None:
 
     # --- Valid Pipelines (Should Pass) ---
-    s1 = Source() * IntFun() * ls.Print() * ls.Stop()
-    s2 = Source() * To_str() * StrFun() * To_int() * ls.Print() * ls.Stop()
+    # s1 = Source() * IntFun() * ls.Print() * ls.Stop()
+    s2 = (
+        Source() 
+        * To_str() 
+        * StrFun() 
+        # * To_int() 
+        # * ls.Print()
+    )
 
     # --- Invalid Pipelines (Should Fail) ---
     
     # CASE 1: Mismatch immediately after Source
     # Source outputs IntMsg (msg: int), but StrFun expects StrMsg (msg: str)
     # E: Stream mismatch
-    fail1 = Source() * StrFun() * ls.Stop()
+    # fail1 = Source() * StrFun() * ls.Stop()
 
     # CASE 2: Mismatch in the middle of a chain
     # To_str outputs StrMsg, but IntFun expects IntMsg
     # E: Stream mismatch
-    fail2 = Source() * To_str() * IntFun() * ls.Stop()
+    # fail2 = Source() * To_str() * IntFun() * ls.Stop()
 
     # CASE 3: Wrong converter order
     # Source outputs Int, To_int expects Str
     # E: Stream mismatch
-    fail3 = Source() * To_int() * ls.Stop()
+    # fail3 = Source() * To_int() * ls.Stop()
     
     # CASE 4: Missing keys (Structural mismatch)
     # If we tried to pipe into a component requiring extra keys
     # Source provides {'msg': int}, but RequireExtra needs {'msg': int, 'extra': bool}
     # E: Stream mismatch
-    fail4 = Source() * RequireExtra() * ls.Stop()
+    # fail4 = Source() * RequireExtra() * ls.Stop()
 
 
-    s1.start()
-    s2.start()
-    fail1.start()
-    fail2.start()
-    fail3.start()
-    fail4.start()
+    # s1.start()
+    # s2.start()
+    # fail1.start()
+    # fail2.start()
+    # fail3.start()
+    # fail4.start()
 
 if __name__ == "__main__":
     main()

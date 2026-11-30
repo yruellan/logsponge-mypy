@@ -58,6 +58,7 @@ def main() -> None:
 
     # A source is split into two parallel processors, and their outputs are then merged back
     # into a single stream for the collector.
+
     circuit = (
         InputSource()
         * (ProcessorA() | ProcessorB())

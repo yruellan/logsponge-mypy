@@ -4,15 +4,17 @@
 \usepackage{hyperref}
 \usepackage{listings}
 \usepackage{xcolor}
+\usepackage{amsmath} % Added for better math support
 
-% Define custom colors
+\geometry{a4paper, margin=1in}
+
+% --- Syntax Highlighting Configuration ---
 \definecolor{codegreen}{rgb}{0,0.6,0}
 \definecolor{codegray}{rgb}{0.5,0.5,0.5}
 \definecolor{codepurple}{rgb}{0.58,0,0.82}
 \definecolor{backcolour}{rgb}{0.95,0.95,0.92}
 \definecolor{codeblue}{rgb}{0,0,0.8}
 
-% Configure listings style
 \lstdefinestyle{mystyle}{
     backgroundcolor=\color{backcolour},   
     commentstyle=\color{codegreen},
@@ -33,8 +35,7 @@
 }
 
 \lstset{style=mystyle}
-
-\geometry{a4paper, margin=1in}
+% -----------------------------------------
 
 \title{Analysis of the logsponge-mypy Project}
 \author{Scientific Report}
@@ -53,44 +54,18 @@ The \texttt{logsponge-mypy} project addresses specific challenges in the LogicSp
 
 Standard Python type hints often fail to capture the complex, structural dependencies between these dynamic components. This limitation can lead to invisible incompatibilities where a producer (Left-Hand Side, LHS) fails to emit the data structure required by a consumer (Right-Hand Side, RHS). The \texttt{logsponge-mypy} plugin aims to mitigate these runtime errors by enforcing static compatibility checks.
 
-\section{Methodology}
-The core methodology of the project relies on \textbf{structural subtyping} rather than nominal inheritance to verify component compatibility.
+\section{System Design}
+The system relies on a combination of strict data contracts and structural subtyping to ensure component compatibility.
 
-\subsection{Data Contracts}
-Components within the framework define their data requirements using \texttt{TypedDict} structures. These schemas are assigned to class attributes specifically named \texttt{Input} and \texttt{Output}.
-
-\subsection{Validation Logic}
-When two components are composed (e.g., \texttt{Stream A * Stream B}), the plugin performs a two-step validation:
+\subsection{Structural Subtyping Principle}
+Unlike nominal inheritance, where compatibility is determined by class hierarchy, this project employs \textbf{structural subtyping}. When two components are composed (e.g., \texttt{Stream A * Stream B}), the plugin performs a two-step validation:
 \begin{enumerate}
     \item \textbf{Key Existence:} It verifies that the \texttt{Output} schema of the LHS contains all keys required by the \texttt{Input} schema of the RHS.
     \item \textbf{Type Compatibility:} It checks that the types of the values for these keys in the LHS are subtypes of the expected types in the RHS.
 \end{enumerate}
 
-\section{Technical Implementation}
-The tool is implemented as a class named \texttt{StreamPlugin}, which inherits from \texttt{mypy.plugin.Plugin}.
-
-\subsection{Plugin Architecture}
-The plugin registers a specific \textbf{method hook} for the \texttt{\_\_mul\_\_} method. This allows it to intercept and analyze stream composition operations specifically.
-
-\subsection{Component Behavior Classification}
-To enforce logical validity, the plugin categorizes components into three behaviors:
-\begin{itemize}
-    \item \textbf{Source:} Generators of data which cannot be placed on the Right-Hand Side (RHS) of a composition.
-    \item \textbf{Identity:} Components like \texttt{Print} or \texttt{JsonParser} that pass the input type through to the output unmodified.
-    \item \textbf{Sink:} Terminal components (e.g., \texttt{Stop}) that accept any input and end the stream.
-\end{itemize}
-
-\subsection{AST Traversal}
-The implementation involves manual inspection of the Abstract Syntax Tree (AST). The plugin attempts to resolve \texttt{Input} and \texttt{Output} attributes by traversing the Method Resolution Order (MRO), handling various definitions including variable assignments, type aliases, and decorators.
-
-\section{Testing and Validation}
-The project employs an integration testing strategy using \texttt{pytest}. The tests execute \texttt{mypy} as a subprocess against specific test files (e.g., \texttt{hw4.py}). This setup validates that the plugin correctly identifies type errors in invalid streams while allowing valid streams to pass.
-
-\section{Syntax and Usage Examples}
-To illustrate the practical application of the \texttt{LogicSponge} framework and its integration with the \texttt{mypy} plugin, we present examples derived from the project's test suite (\texttt{tests/hw1.py}).
-
-\subsection{Defining Data Contracts}
-Components in the framework communicate via dictionary-like payloads. To enable static analysis, the structure of these payloads is strictly defined using Python's \texttt{TypedDict}. This creates a formal contract for the data flowing through the stream.
+\subsection{Data Contracts}
+To enable this static analysis, the structure of data payloads is strictly defined using Python's \texttt{TypedDict}. These schemas act as formal contracts for the data flowing through the stream. Components declare their data requirements via class attributes explicitly named \texttt{Input} and \texttt{Output}.
 
 \begin{lstlisting}[language=Python, caption=Defining Data Schemas using TypedDict, frame=single]
 from typing import TypedDict
@@ -102,55 +77,110 @@ class HelloMsg(TypedDict):
 # Define the structure of the message expected by the next component
 class WorldMsg(TypedDict):
     message: str
-
-# You can also use inline TypedDict definitions
-AnotherMsg = TypedDict('AnotherMsg', {'message': str})
 \end{lstlisting}
 
-\subsection{Annotating Components}
-Components are implemented as classes inheriting from \texttt{SourceTerm} (for producers) or \texttt{FunctionTerm} (for processors). The critical requirement for the \texttt{logsponge-mypy} plugin is the declaration of \texttt{Input} and \texttt{Output} class attributes. These attributes link the runtime logic to the static \texttt{TypedDict} definitions.
+\subsection{Interface and Composition}
+Components are implemented as classes inheriting from \texttt{SourceTerm} (for producers) or \texttt{FunctionTerm} (for processors). The \texttt{Input} and \texttt{Output} attributes link runtime logic to the static definitions.
 
 \begin{lstlisting}[language=Python, caption=Component Definition with Type Annotations, frame=single]
 import logicsponge.core as ls
 
 class Hello(ls.SourceTerm):
-    """
-    A Source component that generates data.
-    It declares 'Output' so the plugin knows what it produces.
-    """
-    Output = HelloMsg
+    Output = HelloMsg  # Declares production contract
 
     def generate(self):
         yield ls.DataItem({"message": "Hello"})
 
 class World(ls.FunctionTerm):
-    """
-    A Function component that processes data.
-    It declares both 'Input' requirements and 'Output' guarantees.
-    """
-    Input = HelloMsg
-    Output = WorldMsg
+    Input = HelloMsg   # Declares requirement contract
+    Output = WorldMsg  # Declares production contract
 
     def f(self, di: ls.DataItem) -> ls.DataItem:
-        # Business logic transforming the data
         return ls.DataItem({"message": di["message"] + " World!"})
 \end{lstlisting}
 
-\subsection{Stream Composition}
-The framework uses the multiplication operator (\texttt{*}) to compose terms into a pipeline. The \texttt{logsponge-mypy} plugin intercepts this operator to verify that the \texttt{Output} of the left-hand term satisfies the \texttt{Input} of the right-hand term.
+The framework uses the multiplication operator (\texttt{*}) to compose terms. The plugin intercepts this operator to verify compatibility. Formally, if $\Gamma$ represents the typing environment, the composition rule enforced by the plugin is:
 
-Formally, the plugin use the following rule of typing:
 $${\frac {\Gamma \vdash f: \alpha \to \beta \qquad \Gamma \vdash g: \beta \to \gamma }{\Gamma \vdash (f * g): \alpha \to \gamma }}$$
 
 \begin{lstlisting}[language=Python, caption=Safe Stream Composition, frame=single]
 def main() -> None:
     # The plugin validates this chain at type-checking time:
     # Hello (outputs HelloMsg) -> World (requires HelloMsg)
-    
     stream = Hello() * World()
     
-    # If the types were incompatible (e.g., missing keys), 
-    # mypy would raise a "Stream mismatch" error here.
+    # Incompatible types raise a "Stream mismatch" error here.
+\end{lstlisting}
+
+\section{Technical Implementation}
+The tool is implemented as a class named \texttt{StreamPlugin}, which inherits from \texttt{mypy.plugin.Plugin}.
+
+\subsection{Plugin Architecture}
+The plugin registers a specific \textbf{method hook} for the \texttt{\_\_mul\_\_} method, allowing it to intercept and analyze stream composition operations specifically. To enforce logical validity, the plugin categorizes components into three behaviors:
+\begin{itemize}
+    \item \textbf{Source:} Generators which cannot be on the RHS of a composition.
+    \item \textbf{Identity:} Components (e.g., \texttt{Print}) that pass input types through unmodified.
+    \item \textbf{Sink:} Terminal components (e.g., \texttt{Stop}) that accept any input.
+\end{itemize}
+
+\subsection{AST Traversal}
+The implementation involves manual inspection of the Abstract Syntax Tree (AST). The plugin attempts to resolve \texttt{Input} and \texttt{Output} attributes by traversing the Method Resolution Order (MRO), handling definitions via variable assignments, type aliases, and decorators.
+
+\section{Testing and Validation}
+To ensure the reliability of the static analysis plugin, the project implements a rigorous testing strategy that validates the plugin's behavior within the actual \texttt{mypy} execution environment.
+
+\subsection{Continuous Integration Pipeline}
+The project leverages GitHub Actions for Continuous Integration (CI). The pipeline is designed for high reproducibility and performance using \texttt{uv}, a modern Python package manager.
+
+\begin{itemize}
+    \item \textbf{Environment Determinism:} The CI workflow explicitly installs dependencies using the \texttt{uv sync --frozen} command. This ensures that the test environment is an exact replica of the development environment defined in \texttt{uv.lock}, preventing regression due to dependency updates.
+    \item \textbf{Automated Triggers:} The validation suite executes automatically on every code push and pull request, providing immediate feedback on plugin stability.
+\end{itemize}
+
+\subsection{Integration Testing Strategy}
+Unlike standard unit tests that might mock internal components, the test suite employs \textbf{Black-Box Integration Testing}. The test runner (\texttt{tests/test\_plugin.py}) executes the full \texttt{mypy} process against a set of predefined fixture files.
+
+This approach is critical for a compiler plugin, as it verifies the interaction between the plugin hooks, the \texttt{mypy} AST (Abstract Syntax Tree), and the error reporting system.
+
+\begin{lstlisting}[language=Python, caption=Integration Test Harness using Subprocess, frame=single]
+def run_mypy(file_name):
+    """Runs mypy on a specific file and captures output."""
+    file_path = os.path.join(TYPED_DATA_DIR, file_name)
+    config_path = os.path.join(BASE_DIR, "mypy.ini")
+    
+    # Executes mypy as a separate process
+    result = subprocess.run(
+        ["mypy", file_path, "--config-file", config_path],
+        capture_output=True,
+        text=True
+    )
+    return result.returncode, result.stdout, result.stderr
+\end{lstlisting}
+
+\subsection{Test Case Categories}
+The system defines two primary categories of test fixtures to validate the structural subtyping logic:
+
+\begin{enumerate}
+    \item \textbf{Compliance Tests (Positive):} 
+    Files such as \texttt{hw1.py} and \texttt{hw2.py} contain valid stream compositions. The test suite asserts that the plugin permits these constructions (Exit Code 0) without raising false positive errors. This includes scenarios with mixed types and unannotated components, verifying the plugin's fallback mechanisms.
+    
+    \item \textbf{Rejection Tests (Negative):}
+    The file \texttt{hw4.py} contains intentionally flawed compositions (e.g., missing keys or incompatible types). The test suite asserts that:
+    \begin{itemize}
+        \item The type checker identifies the error (Non-zero Exit Code).
+        \item The specific error message "Stream mismatch" is present in the standard output.
+    \end{itemize}
+\end{enumerate}
+
+\begin{lstlisting}[language=Python, caption=Validating Error Detection, frame=single]
+def test_generics_mismatch_fails():
+    """
+    Ensures that invalid compositions trigger the specific plugin error.
+    """
+    exit_code, stdout, stderr = run_mypy("hw4.py")
+    
+    assert exit_code != 0, "Mypy should have failed on invalid stream."
+    assert "Stream mismatch" in stdout, "Plugin failed to report specific mismatch error."
 \end{lstlisting}
 
 \section{Discussion and Limitations}
@@ -159,5 +189,15 @@ While effective, the current implementation has identifiable limitations:
     \item \textbf{Generics Support:} There are indications of ongoing work to support generic types (e.g., \texttt{XtoY\_Gen[T]}), but the functionality appears to be primarily used for detecting mismatches in the current test suite.
     \item \textbf{Attribute Resolution Complexity:} The static resolution of Python attributes is complex, requiring the plugin to explicitly handle multiple edge cases such as inherited attributes and decorated classes.
 \end{itemize}
+
+
+\section{TO ADD}
+
+\subsection{Parallel Composition Rules}
+The framework also supports parallel composition using the pipe operator (\texttt{|}), which allows multiple branches to process the same input. The following inference rules formalize this behavior:
+
+$$\frac{f : a \to b \quad g : a \to c}{(f \mid g) : a \to b + c}$$
+
+$$\frac{f : a \to b \quad g : a \to b \quad h : b \to c}{(f \mid g) * h : a \to c}$$
 
 \end{document}

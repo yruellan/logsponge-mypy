@@ -1,4 +1,4 @@
-# xfail: ls.MergeToSingleStream has no Input/Output behaviour yet (option C)
+# xfail: the Merge rule (MergeToSingleStream after a parallel composition) is not implemented yet (option C)
 """Fan-out then merge: `Src * (A | B) * ls.MergeToSingleStream() * C`,
 where C accepts the outputs of both branches."""
 from collections.abc import Iterator

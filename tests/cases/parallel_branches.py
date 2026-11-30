@@ -1,4 +1,3 @@
-# xfail: `A * B` is typed as B, so a composite branch loses its Input (option B)
 """Branches that are themselves pipelines: `Src * (A * SinkA | B * SinkB)`.
 This should type-check: Src feeds A and B, which feed their own sinks."""
 from collections.abc import Iterator

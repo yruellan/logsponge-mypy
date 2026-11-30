@@ -79,4 +79,4 @@ ok_property = Hello() * UsesProperty()
 ok_inherited = Hello() * InheritsContract()
 
 # --- rejected (allow_untyped_streams = false in pyproject.toml) -------------
-bad_untyped = Hello() * Untyped()  # E: No Input type found on RHS
+bad_untyped = Hello() * Untyped()  # E: No Input type found on 'Untyped'

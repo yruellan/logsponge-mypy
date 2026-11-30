@@ -24,23 +24,21 @@ class To_str(ls.FunctionTerm):
     Output = StrMsg
 ```
 
-## What works (status as of 2026-11-30)
+## How the plugin works
 
-- **Plugin loading and configuration.** mypy loads `StreamPlugin` via `mypy.ini`; the
+- **Loading.** `mypy.ini` loads `mypy_pkg/plugin.py` and adds `mypy_pkg/stubs` to `mypy_path`,
+  where the carrier type `logsponge_circuit.Circuit[In, Out]` lives. The
   `[tool.logicsponge] allow_untyped_streams` flag is read from `pyproject.toml`.
-- **Reading `Input` / `Output` contracts.** `_get_type_attribute` resolves them through the MRO
-  when they are a nested class, a plain assignment (`Output = HelloMsg`), a functional
-  `TypedDict('X', {...})`, or a `@property` returning `type[...]`.
-- **Pairwise compatibility check.** Given a left `Output` and a right `Input`, the plugin
-  accepts exact matches, `Any`, nominal subtypes, and TypedDicts that structurally provide every
-  required key with a compatible type. It reports `Stream mismatch` errors for a missing key or
-  a wrong key type.
-- **Library behaviours.** `ls.Print` is treated as identity (passes its input type through) and
-  `ls.Stop` as a sink (accepts anything).
-- **Parallel operator `|`.** Typed as a union of both branches; a following `*` is checked
-  against every member of the union.
-- **Runtime.** The logicsponge circuits in `plain_examples/` and `tests/` run normally; the
-  plugin only affects static checking.
+- **Hooks.** `get_method_hook` intercepts `__mul__` (`*`) and `__or__` (`|`) on every subclass
+  of `logicsponge.core.logicsponge.Term`.
+- **Signatures.** Every operand gets a signature `In ⇒ Out` (`StreamPlugin.signature`): a
+  `Circuit[In, Out]` carries it in its type arguments; a single term builds it from its
+  `Input` / `Output` contract and its stream name. The result of `*` and `|` is a new
+  `Circuit[In, Out]`, so `reveal_type(circuit)` shows what the circuit reads and produces.
+- **Errors.** A violated rule is reported at the composition with a `Stream mismatch` /
+  `Unsupported composition` / `Duplicate stream name` message, and the result becomes `Any` so
+  one mistake does not cascade.
+- **Runtime.** The plugin only affects static checking; circuits run as before.
 - **CI.** `.github/workflows/test.yml` installs with `uv sync --frozen` and runs pytest.
 
 ## Features and tests
@@ -54,32 +52,46 @@ mypy must report. Read a case file to see what the plugin allows and refuses.
 | Sequential composition `A * B` (Output of A must satisfy Input of B) | `sequential_basic.py` | ✅ supported |
 | Structural TypedDict matching (extra keys OK, missing key / wrong type rejected, `Any`) | `typeddict_structural.py` | ✅ supported |
 | Contract syntax: class, functional, inline, nested class, `@property`, inherited; untyped terms rejected | `contract_syntax.py` | ✅ supported |
-| Library terms: `ls.Print` (identity), `ls.Stop` (sink) | `library_terms.py` | ✅ supported |
-| Fan-out `Src * (A \| B)` | `parallel_fanout.py` | ✅ supported (but `(A \| B) * C` is accepted unsoundly, see rules) |
-| Branches that are pipelines `Src * (A * SA \| B * SB)` | `parallel_branches.py` | ❌ xfail: `A * B` is typed as `B`, the composite loses its Input |
-| `ls.MergeToSingleStream` after a fan-out | `merge.py` | ❌ xfail: no Input/Output behaviour for library merge terms |
+| Library terms: `ls.Print` (forwards its item), `ls.Stop` (sink) | `library_terms.py` | ✅ supported |
+| Parallel `A \| B`: fan-out, product consumed by name, `name=`, duplicate names rejected | `parallel_fanout.py` | ✅ supported |
+| Branches that are pipelines `Src * (A * SA \| B * SB)` | `parallel_branches.py` | ✅ supported |
+| `ls.MergeToSingleStream` after a fan-out | `merge.py` | ❌ xfail: rejected until the Merge rule is implemented (option C) |
 | Generic terms `XtoY_Gen[T]` | `generics.py` | ❌ xfail: type variables not resolved |
 
 ### Typing rules
 
-A judgement $A : \sigma \to \tau$ means that term `A` reads items of record type $\sigma$ and
-emits items of record type $\tau$. Records are TypedDicts $\lbrace k_1 : \tau_1, \dots \rbrace$,
-$\mathbf{1}$ is "no input" (a source), $\mathbf{0}$ is "no output" (a sink) and $\top$ is `Any`.
-Each rule names the case file that exercises it.
-
-#### Contract declaration (`contract_syntax.py`) ✅
+A circuit is typed $X : \alpha \Rightarrow M$: it reads items of record type $\alpha$ and
+produces the output streams $M$, a map from stream name to record type
+$\lbrace n_1 : \tau_1, \dots \rbrace$. Records are TypedDicts, $\mathbf{1}$ is "no input"
+(a source) and $\top$ is `Any`. The item that the next term receives is
 
 ```math
-\frac{\mathtt{Input}(T) = \sigma \qquad \mathtt{Output}(T) = \tau}{T() : \sigma \to \tau}\;(\mathrm{Decl})
-\qquad\qquad
-\frac{T <: \mathtt{SourceTerm} \qquad \mathtt{Output}(T) = \tau}{T() : \mathbf{1} \to \tau}\;(\mathrm{Src})
+\mathrm{in}(M) =
+\begin{cases}
+\tau & \text{if } M = \lbrace n : \tau \rbrace \\
+\lbrace n_1 : \tau_1, \dots, n_k : \tau_k \rbrace & \text{if } k > 1 \quad\text{(the product, keyed by stream name)}
+\end{cases}
 ```
 
-*Implementation.* `Input` / `Output` are looked up through the MRO (`_get_type_attribute`), so
-they can be inherited. A missing contract is an error ("No Input/Output type found"), unless
-`allow_untyped_streams = true`, in which case the check is skipped (the term behaves as
-$\top \to \top$). A source on the right of `*` is rejected only because it has no `Input`;
-`Behavior.SOURCE` is never registered.
+These semantics were checked by running circuits with logicsponge 0.0.9: after `A | B` the next
+term receives one item `{"A": {...}, "B": {...}}`; branches are synchronised by an inner join on
+the source index, so every field of the product is present (items that do not line up are
+dropped, which the types do not express).
+
+#### Terms and names (`contract_syntax.py`) ✅
+
+```math
+\frac{\mathtt{Input}(T) = \sigma \qquad \mathtt{Output}(T) = \tau}{T() : \sigma \Rightarrow \lbrace n_T : \tau \rbrace}\;(\mathrm{Term})
+\qquad\qquad
+\frac{T <: \mathtt{SourceTerm} \qquad \mathtt{Output}(T) = \tau}{T() : \mathbf{1} \Rightarrow \lbrace n_T : \tau \rbrace}\;(\mathrm{Src})
+```
+
+$n_T$ is the stream name: the literal `name="..."` argument, else the class name (as in
+logicsponge). A non-literal `name=` is an error, since the stream name cannot be known.
+`Input` / `Output` are looked up through the MRO. A missing contract is an error unless
+`allow_untyped_streams = true`, in which case it is $\top$. *Limitations:* a term held in a
+variable (`a = A(name="x"); a * b`) is named after its class; a positional name (e.g.
+`ls.DataItemFilter(fn)`, whose stream name is `str(fn)`) is not recognised.
 
 #### Structural subtyping (`typeddict_structural.py`) ✅
 
@@ -87,83 +99,71 @@ $\top \to \top$). A source on the right of `*` is rejected only because it has n
 \frac{\forall k \in \mathrm{dom}(\sigma).\;\; k \in \mathrm{dom}(\tau) \;\wedge\; \tau(k) <: \sigma(k)}{\tau <: \sigma}\;(\mathrm{Sub\text{-}Rec})
 \qquad\qquad
 \frac{}{\tau <: \top}\;(\mathrm{Sub\text{-}Top})
+\qquad\qquad
+\frac{\tau <: \sigma_i}{\tau <: \sigma_1 \cup \dots \cup \sigma_n}\;(\mathrm{Sub\text{-}Union})
 ```
 
-Width subtyping (the producer may have extra keys) and depth subtyping (field types are compared
-with mypy's `is_subtype`, so `int <: float` and `x: Any` accepts anything).
+Width and depth subtyping, applied recursively (so it also checks products such as
+`{"Double": IntMsg, ...}`). Non-record fields are compared with mypy's `is_subtype` (so
+`int <: float`). *Implementation differences:* depth subtyping is covariant, which mypy itself
+forbids for mutable TypedDicts (sound as long as a term does not write into the item it
+received); `NotRequired` keys are treated as required.
 
-*Implementation differences.* (1) A nominal check (`Output` inherits from `Input`) is tried
-first. (2) Depth subtyping is covariant, which mypy itself forbids for mutable TypedDicts; this is
-sound only as long as a term does not write into the item it received. (3) `NotRequired` keys
-are treated as required.
-
-#### Sequential composition (`sequential_basic.py`) ✅
+#### Sequential composition (`sequential_basic.py`, `parallel_branches.py`) ✅
 
 ```math
-\frac{A : \alpha \to \tau \qquad B : \sigma \to \beta \qquad \tau <: \sigma}{A * B : \alpha \to \beta}\;(\mathrm{Seq})
+\frac{X : \alpha \Rightarrow M \qquad Y : \beta \Rightarrow N \qquad \mathrm{in}(M) <: \beta}{X * Y : \alpha \Rightarrow N}\;(\mathrm{Seq})
+\qquad\qquad
+\frac{Y : \mathbf{1} \Rightarrow N}{X * Y\ \text{rejected}}\;(\mathrm{Seq\text{-}Src})
 ```
 
-*Implementation difference.* The result of `A * B` is typed as `B` itself, i.e.
-$\sigma \to \beta$ instead of $\alpha \to \beta$. This is harmless for left-nested chains
-`((A * B) * C)`, where only the output is read next, but it loses $\alpha$ when a composite is
-on the right of `*` (see *Composite branches* below).
+$Y$ may itself be a composite: `Src * (A * SA | B * SB)` checks the source against the inputs
+of `A` and `B`, because a `Circuit` keeps its own $\beta$.
 
 #### Library terms (`library_terms.py`) ✅
 
 ```math
-\frac{A : \alpha \to \tau}{A * \mathtt{Print}() : \alpha \to \tau}\;(\mathrm{Print})
+\frac{X : \alpha \Rightarrow M}{X * \mathtt{Print}() : \alpha \Rightarrow \lbrace n_{\mathtt{Print}} : \mathrm{in}(M) \rbrace}\;(\mathrm{Print})
 \qquad\qquad
-\frac{A : \alpha \to \tau}{A * \mathtt{Stop}() : \alpha \to \mathbf{0}}\;(\mathrm{Stop})
+\frac{X : \alpha \Rightarrow M}{X * \mathtt{Stop}() : \alpha \Rightarrow \emptyset}\;(\mathrm{Stop})
 ```
 
-*Implementation.* Looked up by the right-hand class name in `LIBRARY_BEHAVIORS`
-(`IDENTITY`, `SINK`). Other library terms (`Flatten`, `AddIndex`, `DataItemFilter`,
-`MergeToSingleStream`, ...) have no rule yet and fail with "No Input type found".
+`Print` forwards the item it receives (after `A | B`, the product) as one stream named after
+itself. Nothing may follow `Stop`. Other library terms (`Flatten`, `AddIndex`,
+`DataItemFilter`, ...) have no rule yet and are rejected as untyped.
 
-#### Parallel composition and fan-out (`parallel_fanout.py`) ⚠️ partly
-
-At runtime (checked by running a circuit), `A | B` broadcasts its input to both terms, and the
-next term receives **one item holding both outputs, keyed by term name**:
-`{"A": {...}, "B": {...}}`. The ideal rule is therefore a product, with $n_A$ the name of `A`
-and $\alpha \wedge \alpha'$ the record that satisfies both inputs:
+#### Parallel composition (`parallel_fanout.py`) ✅
 
 ```math
-\frac{A : \alpha \to \tau_A \qquad B : \alpha' \to \tau_B}{A \mid B \;:\; \alpha \wedge \alpha' \to \lbrace n_A : \tau_A,\; n_B : \tau_B \rbrace}\;(\mathrm{Par})
+\frac{X : \alpha \Rightarrow M \qquad Y : \beta \Rightarrow N \qquad \mathrm{dom}(M) \cap \mathrm{dom}(N) = \emptyset}{X \mid Y : \alpha \wedge \beta \Rightarrow M \cup N}\;(\mathrm{Par})
 ```
 
-Fan-out is `Seq` followed by `Par`:
-
-```math
-\frac{S : \mathbf{1} \to \tau \qquad A : \alpha \to \tau_A \qquad B : \alpha' \to \tau_B \qquad \tau <: \alpha \qquad \tau <: \alpha'}{S * (A \mid B) \;:\; \mathbf{1} \to \lbrace n_A : \tau_A,\; n_B : \tau_B \rbrace}\;(\mathrm{Fan\text{-}out})
-```
-
-*Implementation.* `A | B` is typed as the union `A | B` of the two term types, and `*` checks
-every pair of the Cartesian product. For `S * (A | B)` this checks $\tau <: \alpha$ and
-$\tau <: \alpha'$, which matches the rule. For `(A | B) * C` it checks $\tau_A <: \sigma_C$ and
-$\tau_B <: \sigma_C$ separately, i.e. a *sum* $\tau_A + \tau_B$ (also the rule written in the
-report). That is **unsound**: `C` actually receives the product above, so
-`Source() * (Double() | Negate()) * Double()` type-checks but raises `KeyError` at runtime.
+Both branches receive the same items, so the input is the meet $\alpha \wedge \beta$ (a record
+satisfying both; incompatible field types are an error). Output streams are put side by side;
+nesting flattens (`(A | B) | C` yields three streams). Two streams with the same name are an
+error, as logicsponge raises `ValueError` when building such a circuit. For example
+`Source() * (Double() | Negate())` has type
+`Circuit[None, {Double: IntMsg, Negate: IntMsg}]`, and the next term must accept
+`{"Double": IntMsg, "Negate": IntMsg}`: plugging `Double()` directly is rejected (it would raise
+`KeyError` at runtime).
 
 #### Planned
 
 **Merge (`merge.py`, option C).** With `combine=True`, `MergeToSingleStream` flattens the
-product into one record ($\oplus$ = record concatenation; on a key collision the last branch wins,
-so the plugin could reject overlapping keys). Without `combine` it is the identity on the product.
+product into one record. $\oplus$ is record concatenation; on a key collision the right-most
+branch wins at runtime, so the plugin should reject overlapping keys. Without `combine` (or on a
+single stream) it forwards the item unchanged.
 
 ```math
-\frac{P : \alpha \to \lbrace n_1 : \tau_1, \dots, n_k : \tau_k \rbrace}{P * \mathtt{MergeToSingleStream}(\mathtt{combine{=}True}) \;:\; \alpha \to \tau_1 \oplus \dots \oplus \tau_k}\;(\mathrm{Merge})
+\frac{X : \alpha \Rightarrow \lbrace n_1 : \tau_1, \dots, n_k : \tau_k \rbrace}{X * \mathtt{MergeToSingleStream}(\mathtt{combine{=}True}) \;:\; \alpha \Rightarrow \lbrace n_{\mathtt{M}} : \tau_1 \oplus \dots \oplus \tau_k \rbrace}\;(\mathrm{Merge})
 ```
 
-**Composite branches (`parallel_branches.py`, option B).** No new rule is needed: once `Seq`
-returns $\alpha \to \beta$ (for instance as a synthetic `Pipe[α, β]` type) instead of `B`,
-`Par` applies to `(A * SA) | (B * SB)` directly.
-
-**Generics (`generics.py`).** Explicit instantiation substitutes the type variable. Without an
+**Generics (`generics.py`).** Explicit instantiation substitutes the type variable; without an
 explicit argument, $\rho$ would be inferred from the left operand by solving
-$\tau_A <: \sigma[X]$.
+$\mathrm{in}(M) <: \sigma[X]$.
 
 ```math
-\frac{T[X] : \sigma[X] \to \tau[X]}{T[\rho]() : \sigma[X := \rho] \to \tau[X := \rho]}\;(\mathrm{Inst})
+\frac{T[X] : \sigma[X] \Rightarrow \lbrace n_T : \tau[X] \rbrace}{T[\rho]() : \sigma[X := \rho] \Rightarrow \lbrace n_T : \tau[X := \rho] \rbrace}\;(\mathrm{Inst})
 ```
 
 ### Writing a test case
@@ -174,7 +174,7 @@ and compares the output with markers in the file:
 ```python
 ok = Source() * IntFun()                    # no marker: must type-check
 bad = Source() * StrFun()  # E: Key 'msg' type mismatch
-bad = Src() * (A() | B())  # E: type mismatch  # N: Right operand is of type "A | B"
+reveal_type(c)  # N: Revealed type is "logsponge_circuit.Circuit[
 ```
 
 - `# E: <text>`: an error containing `<text>` must be reported on this line. Any error without a
@@ -186,4 +186,3 @@ bad = Src() * (A() | B())  # E: type mismatch  # N: Right operand is of type "A 
 
 Keep each composition on one line: mypy reports the error on the first line of the expression.
 
-The older `tests/hw*.py` files are exploratory scripts and are not run by the test suite.

@@ -27,6 +27,8 @@ from mypy.nodes import (
     TypeInfo,
     Var,
 )
+from mypy.erasetype import erase_typevars
+from mypy.expandtype import expand_type
 from mypy.options import Options
 from mypy.plugin import MethodContext, Plugin
 from mypy.subtypes import is_subtype
@@ -39,6 +41,9 @@ from mypy.types import (
     TypedDictType,
     TypeOfAny,
     TypeType,
+    TypeVarId,
+    TypeVarType,
+    UninhabitedType,
     UnionType,
     get_proper_type,
 )
@@ -123,7 +128,8 @@ class StreamPlugin(Plugin):
             return ctx.default_return_type
         (lhs_t, lhs_e), (rhs_t, rhs_e) = operands
         try:
-            left = self.signature(ctx, lhs_t, lhs_e)
+            # A generic term with nothing on its left: its free variables are unknown (Any).
+            left = instantiate(self.signature(ctx, lhs_t, lhs_e), AnyType(TypeOfAny.special_form))
             if not left.out:
                 raise StreamError("Stream mismatch: the left side is a sink (ls.Stop) and produces no stream.")
             item = in_type(ctx, left.out)
@@ -143,6 +149,7 @@ class StreamPlugin(Plugin):
                 right = self.signature(ctx, rhs, rhs_e)
                 if isinstance(right.inp, NoneType):
                     raise StreamError("Stream mismatch: Cannot compose into a SourceTerm.")
+                right = instantiate(right, item)
                 check_sub(item, right.inp)
                 out = right.out
             return self.circuit(ctx, left.inp, out)
@@ -159,6 +166,12 @@ class StreamPlugin(Plugin):
         try:
             left = self.signature(ctx, lhs_t, lhs_e)
             right = self.signature(ctx, rhs_t, rhs_e)
+            # Both branches receive the same items: a generic branch is instantiated from the
+            # concrete input of the other branch (sound, since that input must be satisfied too).
+            if free_type_vars(left.inp) and not free_type_vars(right.inp):
+                left = instantiate(left, right.inp)
+            elif free_type_vars(right.inp) and not free_type_vars(left.inp):
+                right = instantiate(right, left.inp)
             dup = sorted(left.out.keys() & right.out.keys())
             if dup:
                 raise StreamError(
@@ -223,6 +236,18 @@ class StreamPlugin(Plugin):
             if not self.allow_untyped_streams:
                 raise StreamError(f"No Output type found on '{info.name}' (declare Output = <TypedDict>).")
             output = AnyType(TypeOfAny.special_form)
+
+        # Generic term (rule Inst): substitute the explicit type arguments, e.g. XtoY_Gen[int].
+        # Arguments mypy could not determine (XtoY_Gen() is XtoY_Gen[Never]) stay free and are
+        # inferred from the left operand in analyze_sequential.
+        subst: dict[TypeVarId, MypyType] = {
+            tv.id: arg
+            for tv, arg in zip(info.defn.type_vars, t.args)
+            if not isinstance(get_proper_type(arg), UninhabitedType)
+        }
+        if subst:
+            inp = get_proper_type(expand_type(inp, subst))
+            output = get_proper_type(expand_type(output, subst))
         return Sig(inp, {name: output})
 
     def term_name(self, ctx: MethodContext, t: Instance, expr: Expression | None) -> str:
@@ -296,6 +321,61 @@ def in_type(ctx: MethodContext, out: dict[str, MypyType]) -> MypyType:
     return make_record(ctx, out)
 
 
+def free_type_vars(t: MypyType) -> set[TypeVarId]:
+    """Type variables occurring in a contract (records, instances, unions)."""
+    p = get_proper_type(t)
+    if isinstance(p, TypeVarType):
+        return {p.id}
+    children: list[MypyType] = []
+    if isinstance(p, TypedDictType):
+        children = list(p.items.values())
+    elif isinstance(p, Instance):
+        children = list(p.args)
+    elif isinstance(p, UnionType):
+        children = list(p.items)
+    found: set[TypeVarId] = set()
+    for child in children:
+        found |= free_type_vars(child)
+    return found
+
+
+def unify(provided: MypyType, required: MypyType, bindings: dict[TypeVarId, MypyType]) -> None:
+    """Bind the type variables of ``required`` by matching it against ``provided``.
+
+    The first occurrence of a variable fixes it; later occurrences are then checked by
+    check_sub like any other field.
+    """
+    p, r = get_proper_type(provided), get_proper_type(required)
+    if isinstance(r, TypeVarType):
+        if r.id not in bindings and not isinstance(p, AnyType):
+            bindings[r.id] = p
+        return
+    if isinstance(p, TypedDictType) and isinstance(r, TypedDictType):
+        for key, req in r.items.items():
+            if key in p.items:
+                unify(p.items[key], req, bindings)
+    elif isinstance(p, Instance) and isinstance(r, Instance) and p.type == r.type:
+        for pa, ra in zip(p.args, r.args):
+            unify(pa, ra, bindings)
+
+
+def instantiate(sig: Sig, item: MypyType) -> Sig:
+    """Rule Inst with inference: solve in(M) <: Input[X] for the free variables of a generic term.
+
+    Variables that the input does not determine are erased to Any in the output.
+    """
+    free = free_type_vars(sig.inp) | {v for t in sig.out.values() for v in free_type_vars(t)}
+    if not free:
+        return sig
+    bindings: dict[TypeVarId, MypyType] = {}
+    unify(item, sig.inp, bindings)
+
+    def solve(t: MypyType) -> MypyType:
+        return erase_typevars(expand_type(t, bindings), free - bindings.keys())
+
+    return Sig(get_proper_type(solve(sig.inp)), {k: solve(v) for k, v in sig.out.items()})
+
+
 def literal_bool_kwarg(expr: Expression | None, kwarg: str, default: bool) -> bool:
     """Value of a keyword argument written as a literal True / False in a constructor call."""
     if not isinstance(expr, CallExpr):
@@ -355,7 +435,11 @@ def meet(a: ProperType, b: ProperType) -> ProperType:
     if isinstance(a, TypedDictType) and isinstance(b, TypedDictType):
         items = dict(a.items)
         for key, typ in b.items.items():
-            if key in items and not is_subtype(items[key], typ):
+            if key in items and isinstance(get_proper_type(items[key]), TypeVarType):
+                items[key] = typ  # a generic branch: the concrete requirement is the meet
+            elif key in items and isinstance(get_proper_type(typ), TypeVarType):
+                pass
+            elif key in items and not is_subtype(items[key], typ):
                 if is_subtype(typ, items[key]):
                     items[key] = typ
                 else:

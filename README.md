@@ -57,7 +57,7 @@ mypy must report. Read a case file to see what the plugin allows and refuses.
 | Parallel `A \| B`: fan-out, product consumed by name, `name=`, duplicate names rejected | `parallel_fanout.py` | ✅ supported |
 | Branches that are pipelines `Src * (A * SA \| B * SB)` | `parallel_branches.py` | ✅ supported |
 | `ls.MergeToSingleStream`: `combine=True` flattens the product, key collisions rejected; without `combine` it forwards the product | `merge.py` | ✅ supported |
-| Generic terms `XtoY_Gen[T]` | `generics.py` | ❌ xfail: type variables not resolved |
+| Generic terms `XtoY_Gen[T]`: explicit `XtoY_Gen[int]()` and inferred `XtoY_Gen()` | `generics.py` | ✅ supported |
 
 ### Typing rules
 
@@ -164,15 +164,23 @@ like the version without `Print` (checked at runtime). On a single stream (an it
 records) `combine=True` forwards the item (`Merge-Id`). `combine=` must be a literal `True` /
 `False`; an item mixing records and plain values is rejected.
 
-#### Planned
-
-**Generics (`generics.py`).** Explicit instantiation substitutes the type variable; without an
-explicit argument, $\rho$ would be inferred from the left operand by solving
-$\mathrm{in}(M) <: \sigma[X]$.
+#### Generic terms (`generics.py`) ✅
 
 ```math
 \frac{T[X] : \sigma[X] \Rightarrow \lbrace n_T : \tau[X] \rbrace}{T[\rho]() : \sigma[X := \rho] \Rightarrow \lbrace n_T : \tau[X := \rho] \rbrace}\;(\mathrm{Inst})
+\qquad
+\frac{X : \alpha \Rightarrow M \qquad T[X] : \sigma[X] \Rightarrow N \qquad \theta = \mathrm{unify}(\mathrm{in}(M), \sigma[X]) \qquad \mathrm{in}(M) <: \sigma\theta}{X * T() : \alpha \Rightarrow N\theta}\;(\mathrm{Seq\text{-}Gen})
 ```
+
+`XtoY_Gen[int]()` substitutes the explicit argument (`Inst`). Without an argument (mypy types
+`XtoY_Gen()` as `XtoY_Gen[Never]`), the variable is inferred from the item the term receives:
+`unify` walks the required record and binds each variable to the provided field type at its
+first occurrence; the binding is then checked like any other field. A variable that nothing
+determines (e.g. a generic term with nothing on its left) becomes $\top$. In a parallel
+composition, a generic branch is instantiated from the concrete input of the other branch,
+since both receive the same items: `CreateIntX() * (XtoY_Gen() | ReadIntX())` binds `T := int`.
+*Limitations:* type-variable bounds and constraints are ignored, and a variable is bound to the
+first provided type (no join of several occurrences).
 
 ### Writing a test case
 

@@ -43,14 +43,41 @@ class To_str(ls.FunctionTerm):
   plugin only affects static checking.
 - **CI.** `.github/workflows/test.yml` installs with `uv sync --frozen` and runs pytest.
 
-### Not working yet
+## Features and tests
 
-- The `*` hook only fires when the left operand is a *library* class: mypy names the hook after
-  the receiver's class (e.g. `hw2.Source.__mul__`), which the `startswith("logicsponge.")`
-  filter rejects. So `Source() * To_str()` is never checked, and the next `*` fails on
-  `SequentialTerm` ("No Output type found on LHS"). Tests: 1/3 pass (`hw1`); `hw2`, `hw4` fail.
-- The test harness expects the error on the `# E:` line itself, but the markers are placed on
-  the line above the code.
-- `A * B` is typed as `B`, so a composite loses its `Input` (affects branches as in `hw5`).
-- `MergeToSingleStream` and other library terms have no `Input`/`Output` behaviour (`hw6`, `hw3`).
-- Generic terms (`XtoY_Gen[T]`, `hw4`) are not resolved.
+Each file in [`tests/cases/`](tests/cases) documents one feature: an `# --- accepted ---` part
+that must type-check cleanly and a `# --- rejected ---` part where each line carries the error
+mypy must report. Read a case file to see what the plugin allows and refuses.
+
+| Feature | Case file | Status |
+|---|---|---|
+| Sequential composition `A * B` (Output of A must satisfy Input of B) | `sequential_basic.py` | ✅ supported |
+| Structural TypedDict matching (extra keys OK, missing key / wrong type rejected, `Any`) | `typeddict_structural.py` | ✅ supported |
+| Contract syntax: class, functional, inline, nested class, `@property`, inherited; untyped terms rejected | `contract_syntax.py` | ✅ supported |
+| Library terms: `ls.Print` (identity), `ls.Stop` (sink) | `library_terms.py` | ✅ supported |
+| Fan-out `Src * (A \| B)`, then `* C` on the union | `parallel_fanout.py` | ✅ supported |
+| Branches that are pipelines `Src * (A * SA \| B * SB)` | `parallel_branches.py` | ❌ xfail: `A * B` is typed as `B`, the composite loses its Input |
+| `ls.MergeToSingleStream` after a fan-out | `merge.py` | ❌ xfail: no Input/Output behaviour for library merge terms |
+| Generic terms `XtoY_Gen[T]` | `generics.py` | ❌ xfail: type variables not resolved |
+
+### Writing a test case
+
+`tests/test_plugin.py` runs mypy (with `mypy.ini`, hence the plugin) on every `tests/cases/*.py`
+and compares the output with markers in the file:
+
+```python
+ok = Source() * IntFun()                    # no marker: must type-check
+bad = Source() * StrFun()  # E: Key 'msg' type mismatch
+bad = Src() * (A() | B())  # E: type mismatch  # N: Right operand is of type "A | B"
+```
+
+- `# E: <text>`: an error containing `<text>` must be reported on this line. Any error without a
+  marker fails the test.
+- `# N: <text>`: a note containing `<text>` must be reported on this line (useful with
+  `reveal_type`).
+- `# xfail: <reason>` in the first lines: known limitation. The test is expected to fail
+  (`strict=True`), so it turns red as soon as the feature works; then remove the line.
+
+Keep each composition on one line: mypy reports the error on the first line of the expression.
+
+The older `tests/hw*.py` files are exploratory scripts and are not run by the test suite.

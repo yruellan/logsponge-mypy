@@ -49,8 +49,13 @@ class StreamPlugin(Plugin):
 
 
     def get_method_hook(self, fullname: str) -> Optional[Callable[[MethodContext], MypyType]]:
-        # Only run this plugin for the logic sponge library
-        if not fullname.startswith("logicsponge."):
+        # Only run this plugin for subclasses of logicsponge's Term.
+        # mypy names the hook after the receiver's class (e.g. "hw2.Source.__mul__"),
+        # so we look the class up and check its MRO instead of the module prefix.
+        cls_name, _, _ = fullname.rpartition(".")
+        sym = self.lookup_fully_qualified(cls_name)
+        info = sym.node if sym else None
+        if not isinstance(info, TypeInfo) or not info.has_base("logicsponge.core.logicsponge.Term"):
             return None
             
         if fullname.endswith(".__mul__"):

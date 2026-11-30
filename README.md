@@ -10,7 +10,8 @@ Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 uv sync                                                  # install deps (logicsponge, mypy, pytest)
 uv run pytest tests/ -v                                  # run the plugin test suite (same as CI)
 uv run mypy tests/hw2.py --config-file mypy.ini          # type-check one file with the plugin
-uv run python plain_examples/hello_world.py              # run a logicsponge circuit at runtime
+uv run mypy examples/temperature.py --config-file mypy.ini   # a typed demo circuit (clean)
+uv run python examples/temperature.py                        # ... and run it
 ```
 
 Stream terms declare their data contracts as class attributes:
@@ -192,4 +193,8 @@ reveal_type(c)  # N: Revealed type is "logsponge_circuit.Circuit[
   (`strict=True`), so it turns red as soon as the feature works; then remove the line.
 
 Keep each composition on one line: mypy reports the error on the first line of the expression.
+
+Files in [`examples/`](examples) are typed, runnable circuits. The suite type-checks them (they
+must be clean, no markers) and runs them, so the README's demo cannot silently rot. The
+untyped `plain_examples/` are kept as plain logicsponge references and are not checked.
 

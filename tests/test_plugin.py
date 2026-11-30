@@ -13,11 +13,15 @@ Notes are only checked when announced (mypy adds extra notes to some errors).
 A line ``# xfail: <reason>`` near the top of a case file marks it as a known limitation:
 the test is expected to fail (``strict=True``), so it turns red as soon as the feature starts
 working and the marker should be removed.
+
+Files in ``examples/`` are type-checked the same way (no markers: they must be clean) and run.
 """
 
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -26,6 +30,7 @@ from mypy import api
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES_DIR = ROOT / "tests" / "cases"
+EXAMPLES_DIR = ROOT / "examples"
 CONFIG = ROOT / "mypy.ini"
 
 MARKER_RE = re.compile(r"#\s*([EN]):\s*(.*?)\s*(?=#\s*[EN]:|$)")
@@ -99,3 +104,18 @@ def test_case(path: Path) -> None:
 
     if problems:
         pytest.fail(f"{path.name}:\n  " + "\n  ".join(problems), pytrace=False)
+
+
+@pytest.mark.parametrize("path", sorted(EXAMPLES_DIR.glob("*.py")), ids=lambda p: p.stem)
+def test_example_typechecks(path: Path) -> None:
+    """Examples carry no markers: they must type-check cleanly."""
+    test_case(path)
+
+
+@pytest.mark.parametrize("path", sorted(EXAMPLES_DIR.glob("*.py")), ids=lambda p: p.stem)
+def test_example_runs(path: Path) -> None:
+    """Examples must also run: the plugin's types are only useful if they match the runtime."""
+    result = subprocess.run(
+        [sys.executable, str(path)], cwd=ROOT, capture_output=True, text=True, timeout=120
+    )
+    assert result.returncode == 0, result.stderr[-2000:]

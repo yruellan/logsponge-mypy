@@ -1,376 +1,484 @@
+"""mypy plugin that type-checks logicsponge circuits.
+
+Typing model (see README, "Typing rules"):
+  every circuit X has a signature  X : In => Out  where
+    In  is the record type X reads (a TypedDict; None for a source; Any if unknown),
+    Out maps each output stream name to the record type it carries.
+  A single term T with contract Input = sigma, Output = tau has  T : sigma => {name(T): tau}.
+  Composite terms are typed as the carrier ``logsponge_circuit.Circuit[In, Out]``.
+"""
+
 from __future__ import annotations
-from typing import Optional, Callable
-from enum import Enum, auto
+
+import os
 import sys
 import tomllib
+from collections.abc import Callable
+from dataclasses import dataclass
 
-from mypy.plugin import Plugin, MethodContext
-from mypy.types import (
-    Type as MypyType, Instance, TypeVarType,
-    AnyType, TypeOfAny, TypeType, CallableType, TypedDictType,
-    UnionType, get_proper_type,
+from mypy.nodes import (
+    CallExpr,
+    Decorator,
+    Expression,
+    MypyFile,
+    NameExpr,
+    StrExpr,
+    TypeAlias,
+    TypeInfo,
+    Var,
 )
-from mypy.nodes import TypeInfo, Var, TypeAlias, Decorator
-from mypy.subtypes import is_subtype
+from mypy.erasetype import erase_typevars
 from mypy.expandtype import expand_type
 from mypy.options import Options
+from mypy.plugin import MethodContext, Plugin
+from mypy.subtypes import is_subtype
+from mypy.types import (
+    AnyType,
+    CallableType,
+    Instance,
+    NoneType,
+    ProperType,
+    TypedDictType,
+    TypeOfAny,
+    TypeType,
+    TypeVarId,
+    TypeVarType,
+    UninhabitedType,
+    UnionType,
+    get_proper_type,
+)
+from mypy.types import Type as MypyType
 
-# https://mypy.readthedocs.io/en/stable/extending_mypy.html
+LS = "logicsponge.core.logicsponge"
+TERM = f"{LS}.Term"
+SOURCE_TERM = f"{LS}.SourceTerm"
+CIRCUIT_MODULE = "logsponge_circuit"
+CIRCUIT = f"{CIRCUIT_MODULE}.Circuit"
+
+# Library terms with a fixed typing behaviour.
+IDENTITY = {f"{LS}.Print"}  # passes its input item through unchanged
+SINK = {f"{LS}.Stop"}  # consumes anything, produces no stream
+MERGE = {f"{LS}.MergeToSingleStream"}  # flattens a product when combine=True
+
+DEBUG = bool(os.environ.get("LOGSPONGE_DEBUG"))
+
+
+def debug(msg: str) -> None:
+    if DEBUG:
+        print(msg)
+
+
+class StreamError(Exception):
+    """A typing error to report at the composition site."""
+
+
+@dataclass
+class Sig:
+    """Signature of a circuit: ``inp => out``.
+
+    ``inp``: ProperType (TypedDictType, Instance, UnionType, AnyType) or NoneType for a source.
+    ``out``: dict stream name -> record type; empty for a sink.
+    """
+
+    inp: ProperType
+    out: dict[str, MypyType]
+
 
 class StreamPlugin(Plugin):
-
     def __init__(self, options: Options) -> None:
         super().__init__(options)
-        
-        # Default value
+
         self.allow_untyped_streams: bool = False
-        
-        # Try to read from pyproject.toml
-        # Note: options.config_file might be 'mypy.ini', 'pyproject.toml', or None
-        config_path = "pyproject.toml" 
-        
-        # If the user explicitly passed a config file to mypy, checks if it is useful
+        config_path = "pyproject.toml"
         if options.config_file and options.config_file.endswith(".toml"):
             config_path = options.config_file
-
         try:
             with open(config_path, "rb") as f:
-                data = tomllib.load(f)
-                # Navigate to [tool.logicsponge]
-                settings = data.get("tool", {}).get("logicsponge", {})
+                settings = tomllib.load(f).get("tool", {}).get("logicsponge", {})
                 self.allow_untyped_streams = settings.get("allow_untyped_streams", False)
-                
-                print(f"Logicsponge Plugin: allow_untyped_streams = {self.allow_untyped_streams}")
         except FileNotFoundError:
             pass
-        except Exception as e:
-            # Be careful not to crash Mypy if config parsing fails
+        except Exception as e:  # never crash mypy on a bad config
             print(f"Warning: Could not parse configuration: {e}")
 
+    # ------------------------------------------------------------------ hooks
 
-    def get_method_hook(self, fullname: str) -> Optional[Callable[[MethodContext], MypyType]]:
-        # Only run this plugin for the logic sponge library
-        if not fullname.startswith("logicsponge."):
-            return None
-            
-        if fullname.endswith(".__mul__"):
-            return self.analyze_composition
-        if fullname.endswith(".__or__"):
-            return self.analyze_parallel
-        return None
-    
-    def analyze_parallel(self, ctx: MethodContext) -> MypyType:
-        """
-        Hook for the '|' operator (parallel composition).
-        Returns a Union of the LHS and RHS types, effectively modeling 
-        the result as a group of parallel streams.
-        """
-        lhs_type = ctx.type
-        if not ctx.arg_types or not ctx.arg_types[0]:
-            return ctx.default_return_type
-        rhs_type = ctx.arg_types[0][0]
-        
-        # We simply unite the types. Subsequent '*' operations will need to 
-        # check compatibility against every member of this union.
-        return UnionType.make_union([lhs_type, rhs_type])
-
-    def analyze_composition(self, ctx: MethodContext) -> MypyType:
-        """
-        Hook for the '*' operator (stream composition).
-        Checks if LHS can feed into RHS. Handles cases where LHS or RHS
-        are Unions (created by '|' or branching) by verifying all combinations.
-        """
-        lhs_type = ctx.type
-        if not ctx.arg_types or not ctx.arg_types[0]:
-            return ctx.default_return_type
-        rhs_type = ctx.arg_types[0][0]
-
-        # Helper to flatten nested Unions into a list of Instances
-        def get_instances(t: MypyType) -> list[Instance]:
-            t = get_proper_type(t)
-            if isinstance(t, Instance):
-                return [t]
-            if isinstance(t, UnionType):
-                res = []
-                for item in t.items:
-                    res.extend(get_instances(item))
-                return res
+    def get_additional_deps(self, file: MypyFile) -> list[tuple[int, str, int]]:
+        # Make the carrier type available in every module (priority 10 = normal import).
+        if file.fullname == CIRCUIT_MODULE:
             return []
+        return [(10, CIRCUIT_MODULE, -1)]
 
-        # If either side is Any, we cannot strictly check, so we pass.
-        if isinstance(get_proper_type(lhs_type), AnyType) or isinstance(get_proper_type(rhs_type), AnyType):
-            return rhs_type
+    def get_method_hook(self, fullname: str) -> Callable[[MethodContext], MypyType] | None:
+        cls_name, _, method = fullname.rpartition(".")
+        if method not in ("__mul__", "__or__"):
+            return None
+        sym = self.lookup_fully_qualified(cls_name)
+        info = sym.node if sym else None
+        if not isinstance(info, TypeInfo) or not info.has_base(TERM):
+            return None
+        return self.analyze_sequential if method == "__mul__" else self.analyze_parallel
 
-        lhs_instances = get_instances(lhs_type)
-        rhs_instances = get_instances(rhs_type)
+    # ------------------------------------------------------------ composition
 
-        # If we can't analyze the types (e.g. they aren't Instances or Unions), fallback.
-        if not lhs_instances or not rhs_instances:
+    def analyze_sequential(self, ctx: MethodContext) -> MypyType:
+        """Rule Seq:  X : a => M,  Y : b => N,  in(M) <: b   |-   X * Y : a => N."""
+        operands = self._operands(ctx)
+        if operands is None:
             return ctx.default_return_type
+        (lhs_t, lhs_e), (rhs_t, rhs_e) = operands
+        try:
+            # A generic term with nothing on its left: its free variables are unknown (Any).
+            left = instantiate(self.signature(ctx, lhs_t, lhs_e), AnyType(TypeOfAny.special_form))
+            if not left.out:
+                raise StreamError("Stream mismatch: the left side is a sink (ls.Stop) and produces no stream.")
+            item = in_type(ctx, left.out)
+            rhs = get_proper_type(rhs_t)
+            assert isinstance(rhs, Instance)
+            name = self.term_name(ctx, rhs, rhs_e)
+            fullname = rhs.type.fullname
 
-        # Cartesian Product Check:
-        # If LHS is (A | B) and RHS is C, we must ensure A->C is valid AND B->C is valid.
-        # If LHS is A and RHS is (C | D), we must ensure A->C is valid AND A->D is valid.
-        results = []
-        for lhs in lhs_instances:
-            for rhs in rhs_instances:
-                # Check this specific pair
-                res = self.check_pair_compatibility(ctx, lhs, rhs)
-                results.append(res)
-        
-        # Return the union of all resulting types. 
-        # E.g. (A | B) * C  -> Union[Result(A*C), Result(B*C)]
-        return UnionType.make_union(results)
-    
-    def check_pair_compatibility(self, ctx: MethodContext, lhs_type: Instance, rhs_type: Instance) -> MypyType:
-        """
-        Logic to check if a specific LHS Instance matches a specific RHS Instance.
-        Refactored from original check_stream_compatibility to accept explicit types.
-        """
+            if fullname in IDENTITY:
+                out: dict[str, MypyType] = {name: item}
+            elif fullname in SINK:
+                out = {}
+            elif fullname in MERGE:
+                combine = literal_bool_kwarg(rhs_e, "combine", default=False)
+                out = {name: merge_item(ctx, item) if combine else item}
+            else:
+                right = self.signature(ctx, rhs, rhs_e)
+                if isinstance(right.inp, NoneType):
+                    raise StreamError("Stream mismatch: Cannot compose into a SourceTerm.")
+                right = instantiate(right, item)
+                check_sub(item, right.inp)
+                out = right.out
+            return self.circuit(ctx, left.inp, out)
+        except StreamError as e:
+            ctx.api.fail(str(e), ctx.context)
+            return AnyType(TypeOfAny.from_error)
 
-        print(f"\nAnalyzing stream {lhs_type} * {rhs_type}")
-        
-        class Behavior(Enum):
-            SOURCE = auto()
-            IDENTITY = auto()
-            SINK = auto()
-        
-        LIBRARY_BEHAVIORS = {
-            "logicsponge.core.logicsponge.Print": Behavior.IDENTITY,
-            "logicsponge.core.logicsponge.Stop": Behavior.SINK,
-            # "logicsponge.core.logicsponge.JsonParser": Behavior.IDENTITY,
+    def analyze_parallel(self, ctx: MethodContext) -> MypyType:
+        """Rule Par:  X : a => M,  Y : b => N,  dom M # dom N   |-   X | Y : a /\\ b => M u N."""
+        operands = self._operands(ctx)
+        if operands is None:
+            return ctx.default_return_type
+        (lhs_t, lhs_e), (rhs_t, rhs_e) = operands
+        try:
+            left = self.signature(ctx, lhs_t, lhs_e)
+            right = self.signature(ctx, rhs_t, rhs_e)
+            # Both branches receive the same items: a generic branch is instantiated from the
+            # concrete input of the other branch (sound, since that input must be satisfied too).
+            if free_type_vars(left.inp) and not free_type_vars(right.inp):
+                left = instantiate(left, right.inp)
+            elif free_type_vars(right.inp) and not free_type_vars(left.inp):
+                right = instantiate(right, left.inp)
+            dup = sorted(left.out.keys() & right.out.keys())
+            if dup:
+                raise StreamError(
+                    f"Duplicate stream name '{dup[0]}' in parallel composition "
+                    "(logicsponge raises ValueError); give the terms distinct name=\"...\"."
+                )
+            return self.circuit(ctx, meet(left.inp, right.inp), {**left.out, **right.out})
+        except StreamError as e:
+            ctx.api.fail(str(e), ctx.context)
+            return AnyType(TypeOfAny.from_error)
+
+    def _operands(self, ctx: MethodContext) -> tuple[tuple[MypyType, Expression | None], ...] | None:
+        if not ctx.arg_types or not ctx.arg_types[0]:
+            return None
+        lhs_t, rhs_t = ctx.type, ctx.arg_types[0][0]
+        lhs, rhs = get_proper_type(lhs_t), get_proper_type(rhs_t)
+        if isinstance(lhs, AnyType) or isinstance(rhs, AnyType):
+            return None  # an earlier error, or an untyped value: nothing to check
+        if not isinstance(lhs, Instance) or not isinstance(rhs, Instance):
+            return None
+        lhs_e = getattr(ctx.context, "left", None)
+        rhs_e = ctx.args[0][0] if ctx.args and ctx.args[0] else None
+        return ((lhs, lhs_e), (rhs, rhs_e))
+
+    def circuit(self, ctx: MethodContext, inp: ProperType, out: dict[str, MypyType]) -> MypyType:
+        sym = self.lookup_fully_qualified(CIRCUIT)
+        if sym is None or not isinstance(sym.node, TypeInfo):
+            ctx.api.fail("logicsponge plugin: carrier type logsponge_circuit.Circuit not found; "
+                "add 'mypy_path = $MYPY_CONFIG_FILE_DIR/mypy_pkg/stubs' to mypy.ini", ctx.context)
+            return ctx.default_return_type
+        return Instance(sym.node, [inp, make_record(ctx, out)])
+
+    # ------------------------------------------------------------- signatures
+
+    def signature(self, ctx: MethodContext, t: MypyType, expr: Expression | None) -> Sig:
+        """Signature of one operand: a Circuit, or a single term with an Input/Output contract."""
+        t = get_proper_type(t)
+        assert isinstance(t, Instance)
+        info = t.type
+        if info.fullname == CIRCUIT:
+            inp = get_proper_type(t.args[0])
+            out = get_proper_type(t.args[1])
+            assert isinstance(out, TypedDictType)
+            return Sig(inp, dict(out.items))
+
+        name = self.term_name(ctx, t, expr)
+        if info.fullname in IDENTITY | MERGE:
+            return Sig(AnyType(TypeOfAny.special_form), {name: AnyType(TypeOfAny.special_form)})
+        if info.fullname in SINK:
+            return Sig(AnyType(TypeOfAny.special_form), {})
+
+        inp: ProperType = NoneType()
+        if not info.has_base(SOURCE_TERM):
+            declared_inp = self.contract(info, "Input")
+            if declared_inp is None:
+                if not self.allow_untyped_streams:
+                    raise StreamError(f"No Input type found on '{info.name}' (declare Input = <TypedDict>).")
+                declared_inp = AnyType(TypeOfAny.special_form)
+            inp = declared_inp
+        output = self.contract(info, "Output")
+        if output is None:
+            if not self.allow_untyped_streams:
+                raise StreamError(f"No Output type found on '{info.name}' (declare Output = <TypedDict>).")
+            output = AnyType(TypeOfAny.special_form)
+
+        # Generic term (rule Inst): substitute the explicit type arguments, e.g. XtoY_Gen[int].
+        # Arguments mypy could not determine (XtoY_Gen() is XtoY_Gen[Never]) stay free and are
+        # inferred from the left operand in analyze_sequential.
+        subst: dict[TypeVarId, MypyType] = {
+            tv.id: arg
+            for tv, arg in zip(info.defn.type_vars, t.args)
+            if not isinstance(get_proper_type(arg), UninhabitedType)
         }
+        if subst:
+            inp = get_proper_type(expand_type(inp, subst))
+            output = get_proper_type(expand_type(output, subst))
+        return Sig(inp, {name: output})
 
-        rhs_fullname = rhs_type.type.fullname
-        rhs_behavior: Behavior | None = LIBRARY_BEHAVIORS.get(rhs_fullname)
-        # lhs_fullname = lhs_type.type.fullname
-        # lhs_behavior = LIBRARY_BEHAVIORS.get(lhs_fullname)
+    def term_name(self, ctx: MethodContext, t: Instance, expr: Expression | None) -> str:
+        """Stream name of a term: a literal name="..." argument, else the class name."""
+        if isinstance(expr, CallExpr):
+            for arg_name, arg in zip(expr.arg_names, expr.args):
+                if arg_name == "name":
+                    if isinstance(arg, StrExpr):
+                        return arg.value
+                    raise StreamError(
+                        f"Stream name of '{t.type.name}' is not a string literal; "
+                        "the plugin cannot know the name of its output stream."
+                    )
+        return t.type.name
 
-        if rhs_behavior is Behavior.SOURCE:
-            ctx.api.fail(
-                "Stream mismatch: Cannot compose into a SourceTerm.",
-                ctx.context
-            )
-            return AnyType(TypeOfAny.from_error)
-        if rhs_behavior is Behavior.IDENTITY:
-            print(f"\tIdentity term detected: passing through type {lhs_type}")
-            return lhs_type
-
-        if rhs_behavior is Behavior.SINK:
-            print(f"\tSink term detected: accepting any input, returning {rhs_type}")
-            return rhs_type
-        
-        # CASE 3: Regular Terms
-
-        # 1. Extract Output type from Left Hand Side (LHS)
-        lhs_output = self._get_type_attribute(lhs_type.type, "Output")
-        if lhs_output is None:
-            if self.allow_untyped_streams:
-                print("\tAllowing untyped stream due to configuration.")
-                return rhs_type
-            ctx.api.fail("No Output type found on LHS of stream composition.", ctx.context)
-            return AnyType(TypeOfAny.from_error)
-        
-        # 2. Extract Input type from Right Hand Side (RHS)
-        rhs_input = self._get_type_attribute(rhs_type.type, "Input")
-        if rhs_input is None:
-            if self.allow_untyped_streams:
-                print("\tAllowing untyped stream due to configuration.")
-                return rhs_type
-            ctx.api.fail("No Input type found on RHS of stream composition.", ctx.context)
-            return AnyType(TypeOfAny.from_error)
-        
-        # 3. Check Compatibility
-        return self._check_stream_compatibility(ctx, rhs_type, lhs_output, rhs_input)
-
-
-    def _check_stream_compatibility(self, ctx: MethodContext, rhs_type: Instance, lhs_output: TypeInfo, rhs_input: TypeInfo) -> MypyType:
-        """
-        Logic to check if LHS output matches RHS input using structural subtyping.
-        Corrected to verify that LHS satisfies all requirements of RHS.
-        """
-        
-        # 1. Exact Name Match (Optimization)
-        if lhs_output.fullname == rhs_input.fullname:
-            return rhs_type
-
-        # 2. Handle 'Any'
-        if rhs_input.fullname == 'typing.Any':
-            return rhs_type
-
-        # 3. Nominal Subtype Check (Inheritance)
-        # Useful if not using TypedDicts, or if one inherits from the other
-        lhs_out_inst = Instance(lhs_output, [])
-        rhs_in_inst = Instance(rhs_input, [])
-        if is_subtype(lhs_out_inst, rhs_in_inst):
-            return rhs_type
-
-        # 4. TypedDict Structural Check
-        if lhs_output.typeddict_type is None or rhs_input.typeddict_type is None:
-            # If we are here, nominal check failed and one isn't a TypedDict.
-            # We fail because we cannot perform structural comparison on non-TypedDicts.
-            ctx.api.fail(
-                f"Stream mismatch: Cannot compose '{lhs_output.name}' into '{rhs_input.name}' "
-                "(types match neither by inheritance nor TypedDict structure).",
-                ctx.context
-            )
-            return ctx.default_return_type
-        
-        # Prepare generic mappings for the RHS (Input)
-        rhs_map = dict(zip(rhs_type.type.type_vars, rhs_type.args))
-        
-        # KEY FIX: Iterate over RHS (Requirements), not LHS (Available)
-        # We need to ensure every key required by RHS exists in LHS.
-        required_inputs = rhs_input.typeddict_type.items
-        available_outputs = lhs_output.typeddict_type.items
-        
-        for key, type_r in required_inputs.items():
-            
-            # Check A: Does the Output have the required key?
-            type_l = available_outputs.get(key)
-            if type_l is None:
-                ctx.api.fail(
-                    f"Stream mismatch: Input expects key '{key}', but Output does not provide it.",
-                    ctx.context
-                )
-                return AnyType(TypeOfAny.from_error)
-
-            # Check B: Are the types compatible?
-            expected_type = expand_type(type_r, rhs_map)
-            
-            if not is_subtype(type_l, expected_type):
-                ctx.api.fail(
-                    f"Stream mismatch: Key '{key}' type mismatch.\n"
-                    f"  Expected: {expected_type}\n"
-                    f"  Got:      {type_l}",
-                    ctx.context
-                )
-                return AnyType(TypeOfAny.from_error)
-        
-        # If we survive the loop, the types are compatible.
-        return rhs_type
-        
-    def _get_type_attribute(self, type_info: TypeInfo, attr_name: str) -> Optional[TypeInfo]:
-        """
-        Searches for a class attribute (e.g., 'Input', 'Output') in the class 
-        and its parents, returning the TypeInfo of the value assigned to it.
-        """
-        
-        # 1. Search the Class and its Parents (MRO)
-        # type_info.get() only checks the class itself. 
-        # We iterate MRO to find inherited attributes.
+    def contract(self, info: TypeInfo, attr: str) -> ProperType | None:
+        """Type declared by ``Input`` / ``Output`` on a term class (searched through the MRO)."""
         sym = None
-        for base in type_info.mro:
-            sym = base.get(attr_name)
+        for base in info.mro:
+            sym = base.get(attr)
             if sym:
                 break
-
-        if not sym or not sym.node:
-            # Debug tip: If this hits, the line 'Output = ...' is missing from your python code.
-            print(f"\tNo '{attr_name}' attribute found in {type_info.name}")
+        if sym is None or sym.node is None:
             return None
-
         node = sym.node
-
-        # CASE A: It is a nested class definition
-        # class Hello(...):
-        #     class Output(TypedDict): ...
-        if isinstance(node, TypeInfo):
-            print("\tOutput/Input attribute is a TypeInfo.")
-            return node
-        
-        # CASE B: It is a Type Alias
-        if isinstance(node, TypeAlias):
-            print("\tOutput/Input attribute is a TypeAlias.")
-            print(f"{node = }")
-
+        if isinstance(node, TypeInfo):  # nested class
+            return record_of(Instance(node, []))
+        if isinstance(node, TypeAlias):  # Input = Any / Union[...] / Generic[...]
+            return record_of(node.target)
+        if isinstance(node, Decorator):  # @property def Input(self) -> type[X]
+            typ = get_proper_type(node.func.type)
+            if isinstance(typ, CallableType):
+                ret = get_proper_type(typ.ret_type)
+                if isinstance(ret, TypeType):
+                    return record_of(ret.item)
             return None
-        
-        # CASE C: It is a Decorator
-        if isinstance(node, Decorator):
-            print("\tOutput/Input attribute is a Decorator.")
-
-            if not isinstance(node.type, CallableType):
-                print(f"Decorator type is not a CallableType : {type(node.type)}")
-                return None
-            
-            print(f"Decorator type is CallableType: {node.type}")
-            ret_type = get_proper_type(node.type.ret_type)
-            print(f"\tRet_type is {ret_type}")
-            if not isinstance(ret_type, TypeType):
-                print("\tOutput/Input attribute does not reference a class")
-                return None
-            
-            item_type = get_proper_type(ret_type.item)
-            print(f"Decorator return type is TypeType: {ret_type.item} ({item_type})")
-            print(type(item_type)) # mypy.types.TypedDictType
-
-            if isinstance(item_type, Instance):
-                return item_type.type
-            elif isinstance(item_type, TypedDictType):
-                return item_type.fallback.type
-            else:
-                print("Stream mismatch: Output/Input attribute does not reference a class.")
-                return None
-
-        # CASE D: It is a variable assignment
-        # class Hello(...):
-        #     Output = HelloMsg
-        if not isinstance(node, Var):
-            print("\tOutput/Input attribute is not of type 'Type[...]'.")
-            print(f"{type(node) = }\n{node = }")
-            return None
-        
-        # Unwrap the variable's type
-        # The type of the variable 'Output' is 'Type[HelloMsg]'
-        var_type = get_proper_type(node.type)
-        
-        # SUB-CASE 1: It's a TypeType (e.g. Output: Type[HelloMsg] = ...)
-        if isinstance(var_type, TypeType):
-            item_type = get_proper_type(var_type.item)
-            if isinstance(item_type, Instance):
-                return item_type.type
-            else:
-                print("\tOutput/Input attribute does not reference a class.")
-                return None
-
-        # SUB-CASE 2: It's a Callable (e.g. Output = HelloMsg)
-        # Mypy treats the class symbol 'HelloMsg' as its constructor.
-        if isinstance(var_type, CallableType):
-            # We want the return type of the constructor: "-> HelloMsg"
-            ret_type = get_proper_type(var_type.ret_type)
-            if isinstance(ret_type, Instance):
-                return ret_type.type
-            elif isinstance(ret_type, TypedDictType):
-                return ret_type.fallback.type
-            else:
-                print("\tOutput/Input attribute does not reference a class.")
-                print(f"{type(ret_type) = }\n{ret_type = }")
-                return None
-        
-        # SUB-CASE 3: Legacy Instance check (fallback)
-        if isinstance(var_type, Instance):
-            
-            if var_type.type.fullname != 'builtins.type':
-                print("\tOutput/Input attribute is not of type 'Type[...]'.")
-                return None
-
-            # The argument to Type[...] is the actual class (HelloMsg)
-            if not var_type.args:
-                print("\tOutput/Input attribute has no type arguments.")
-                return None
-
-            actual_type = get_proper_type(var_type.args[0])
-            if isinstance(actual_type, Instance):
-                return actual_type.type
-            else:
-                print("\tOutput/Input attribute does not reference a class.")
-                return None
-            
-        print("\tOutput/Input attribute is nor TypeType nor Instance.")
-        print(f"{type(var_type) = }\n{var_type = }")
+        if isinstance(node, Var):  # Input = SomeTypedDict
+            typ = get_proper_type(node.type)
+            if isinstance(typ, TypeType):
+                return record_of(typ.item)
+            if isinstance(typ, CallableType) and typ.is_type_obj():
+                return record_of(typ.ret_type)
+            if isinstance(typ, Instance) and typ.type.fullname == "builtins.type" and typ.args:
+                return record_of(typ.args[0])
+        debug(f"Unsupported {attr} declaration on {info.fullname}: {type(node).__name__}")
         return None
 
+
+# ------------------------------------------------------------------- helpers
+
+
+def record_of(t: MypyType) -> ProperType:
+    """Normalise a declared contract to a TypedDictType when possible."""
+    t = get_proper_type(t)
+    if isinstance(t, Instance) and t.type.fullname == "typing.Any":
+        return AnyType(TypeOfAny.explicit)
+    if isinstance(t, Instance) and t.type.typeddict_type is not None:
+        return t.type.typeddict_type
+    return t
+
+
+def make_record(ctx: MethodContext, items: dict[str, MypyType]) -> TypedDictType:
+    fallback = ctx.api.named_generic_type("typing._TypedDict", [])
+    return TypedDictType(dict(items), set(items), set(), fallback)
+
+
+def in_type(ctx: MethodContext, out: dict[str, MypyType]) -> MypyType:
+    """Item received by the next term: the stream itself, or the product keyed by stream name."""
+    if len(out) == 1:
+        return next(iter(out.values()))
+    return make_record(ctx, out)
+
+
+def free_type_vars(t: MypyType) -> set[TypeVarId]:
+    """Type variables occurring in a contract (records, instances, unions)."""
+    p = get_proper_type(t)
+    if isinstance(p, TypeVarType):
+        return {p.id}
+    children: list[MypyType] = []
+    if isinstance(p, TypedDictType):
+        children = list(p.items.values())
+    elif isinstance(p, Instance):
+        children = list(p.args)
+    elif isinstance(p, UnionType):
+        children = list(p.items)
+    found: set[TypeVarId] = set()
+    for child in children:
+        found |= free_type_vars(child)
+    return found
+
+
+def unify(provided: MypyType, required: MypyType, bindings: dict[TypeVarId, MypyType]) -> None:
+    """Bind the type variables of ``required`` by matching it against ``provided``.
+
+    The first occurrence of a variable fixes it; later occurrences are then checked by
+    check_sub like any other field.
+    """
+    p, r = get_proper_type(provided), get_proper_type(required)
+    if isinstance(r, TypeVarType):
+        if r.id not in bindings and not isinstance(p, AnyType):
+            bindings[r.id] = p
+        return
+    if isinstance(p, TypedDictType) and isinstance(r, TypedDictType):
+        for key, req in r.items.items():
+            if key in p.items:
+                unify(p.items[key], req, bindings)
+    elif isinstance(p, Instance) and isinstance(r, Instance) and p.type == r.type:
+        for pa, ra in zip(p.args, r.args):
+            unify(pa, ra, bindings)
+
+
+def instantiate(sig: Sig, item: MypyType) -> Sig:
+    """Rule Inst with inference: solve in(M) <: Input[X] for the free variables of a generic term.
+
+    Variables that the input does not determine are erased to Any in the output.
+    """
+    free = free_type_vars(sig.inp) | {v for t in sig.out.values() for v in free_type_vars(t)}
+    if not free:
+        return sig
+    bindings: dict[TypeVarId, MypyType] = {}
+    unify(item, sig.inp, bindings)
+
+    def solve(t: MypyType) -> MypyType:
+        return erase_typevars(expand_type(t, bindings), free - bindings.keys())
+
+    return Sig(get_proper_type(solve(sig.inp)), {k: solve(v) for k, v in sig.out.items()})
+
+
+def literal_bool_kwarg(expr: Expression | None, kwarg: str, default: bool) -> bool:
+    """Value of a keyword argument written as a literal True / False in a constructor call."""
+    if not isinstance(expr, CallExpr):
+        return default
+    for arg_name, arg in zip(expr.arg_names, expr.args):
+        if arg_name == kwarg:
+            if isinstance(arg, NameExpr) and arg.fullname in ("builtins.True", "builtins.False"):
+                return arg.fullname == "builtins.True"
+            raise StreamError(f"'{kwarg}=' must be a literal True or False for the plugin to type the stream.")
+    return default
+
+
+def merge_item(ctx: MethodContext, item: MypyType) -> MypyType:
+    """Rule Merge: MergeToSingleStream(combine=True) concatenates the records of a product.
+
+    At runtime it flattens every field that is itself a DataItem (one per input stream) into one
+    dict, the right-most stream winning on a key collision; an item without nested records is
+    forwarded unchanged.
+    """
+    p = get_proper_type(item)
+    if isinstance(p, AnyType) or not isinstance(p, TypedDictType):
+        return item
+    fields = {k: get_proper_type(v) for k, v in p.items.items()}
+    nested = [k for k, v in fields.items() if isinstance(v, TypedDictType)]
+    if not nested:
+        return item  # a single stream: identity
+    if len(nested) != len(fields):
+        raise StreamError("Unsupported composition: MergeToSingleStream(combine=True) on an item mixing records and plain values.")
+    merged: dict[str, MypyType] = {}
+    origin: dict[str, str] = {}
+    for stream, rec in fields.items():
+        assert isinstance(rec, TypedDictType)
+        for key, typ in rec.items.items():
+            if key in merged:
+                raise StreamError(
+                    f"Stream mismatch: MergeToSingleStream(combine=True) would overwrite key '{key}' "
+                    f"from stream '{origin[key]}' with stream '{stream}'; rename one of them."
+                )
+            merged[key], origin[key] = typ, stream
+    return make_record(ctx, merged)
+
+
+def meet(a: ProperType, b: ProperType) -> ProperType:
+    """Input of a parallel composition: a record satisfying both inputs."""
+    if isinstance(a, AnyType):
+        return b
+    if isinstance(b, AnyType):
+        return a
+    if isinstance(a, NoneType):
+        return b
+    if isinstance(b, NoneType):
+        return a
+    if is_subtype(a, b):
+        return a
+    if is_subtype(b, a):
+        return b
+    if isinstance(a, TypedDictType) and isinstance(b, TypedDictType):
+        items = dict(a.items)
+        for key, typ in b.items.items():
+            if key in items and isinstance(get_proper_type(items[key]), TypeVarType):
+                items[key] = typ  # a generic branch: the concrete requirement is the meet
+            elif key in items and isinstance(get_proper_type(typ), TypeVarType):
+                pass
+            elif key in items and not is_subtype(items[key], typ):
+                if is_subtype(typ, items[key]):
+                    items[key] = typ
+                else:
+                    raise StreamError(f"Stream mismatch: branches require incompatible types for key '{key}'.")
+            elif key not in items:
+                items[key] = typ
+        return TypedDictType(items, set(items), set(), a.fallback)
+    raise StreamError("Stream mismatch: branches of a parallel composition require incompatible inputs.")
+
+
+def check_sub(provided: MypyType, required: MypyType, path: str = "") -> None:
+    """Structural (width + depth) subtyping on records; raises StreamError on mismatch."""
+    p, r = get_proper_type(provided), get_proper_type(required)
+    if isinstance(p, AnyType) or isinstance(r, AnyType):
+        return
+    if isinstance(r, UnionType):
+        errors = []
+        for item in r.items:
+            try:
+                check_sub(p, item, path)
+                return
+            except StreamError as e:
+                errors.append(str(e))
+        raise StreamError(errors[0] if errors else "Stream mismatch.")
+    if isinstance(p, TypedDictType) and isinstance(r, TypedDictType):
+        for key, req in r.items.items():
+            where = f"{path}.{key}" if path else key
+            if key not in p.items:
+                raise StreamError(
+                    f"Stream mismatch: Input expects key '{where}', but Output does not provide it."
+                )
+            check_sub(p.items[key], req, where)
+        return
+    if not is_subtype(p, r):
+        if path:
+            raise StreamError(f"Stream mismatch: Key '{path}' type mismatch (expected {r}, got {p}).")
+        raise StreamError(f"Stream mismatch: cannot compose {p} into {r}.")
+
+
 def plugin(version: str) -> type[Plugin]:
-    print(f"StreamPlugin loaded for mypy version {version} and python version {sys.version}")
+    debug(f"StreamPlugin loaded for mypy {version}, python {sys.version}")
     return StreamPlugin

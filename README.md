@@ -1,28 +1,68 @@
 # Mypy Plugin for LogicSponge
 
-This project is a mypy plugin for the python library [logicsponge](https://github.com/innatelogic/logicsponge).
+A mypy plugin that type-checks [logicsponge](https://github.com/innatelogic/logicsponge)
+circuits: every term declares the record it reads (`Input`) and the record it produces
+(`Output`), and mypy rejects compositions with `*` and `|` whose data does not line up,
+before anything runs.
 
-## Usage
+## Quickstart (30 seconds)
 
 Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-uv sync                                                  # install deps (logicsponge, mypy, pytest)
-uv run pytest tests/ -v                                  # run the plugin test suite (same as CI)
-uv run mypy tests/hw2.py --config-file mypy.ini          # type-check one file with the plugin
-uv run mypy examples/temperature.py --config-file mypy.ini   # a typed demo circuit (clean)
-uv run python examples/temperature.py                        # ... and run it
+uv sync                                                      # install logicsponge, mypy, pytest
+uv run mypy examples/temperature.py --config-file mypy.ini   # type-check the demo circuit: clean
+uv run python examples/temperature.py                        # run it
 ```
 
-Stream terms declare their data contracts as class attributes:
+To use the plugin on your own code, add these lines to your `mypy.ini` (paths relative to it):
+
+```ini
+[mypy]
+plugins = mypy_pkg/plugin.py
+mypy_path = $MYPY_CONFIG_FILE_DIR/mypy_pkg/stubs
+```
+
+and declare the contracts on your terms:
 
 ```python
-class IntMsg(TypedDict):
-    msg: int
+class Reading(TypedDict):
+    sensor: str
+    celsius: float
 
-class To_str(ls.FunctionTerm):
-    Input = IntMsg
-    Output = StrMsg
+class Classify(ls.FunctionTerm):
+    Input = Reading                      # what the term reads
+    Output = Level                       # what the term produces
+```
+
+## What it catches
+
+In [`examples/temperature.py`](examples/temperature.py), the two branches of
+`ToFahrenheit() | Classify()` are merged before `Report` reads `fahrenheit` and `level`.
+Drop the merge:
+
+```python
+circuit = Readings() * (ToFahrenheit() | Classify()) * Report() * ls.Print() * ls.Stop()
+```
+
+and mypy reports, without running anything:
+
+```text
+examples/temperature.py:82: error: Stream mismatch: Input expects key 'fahrenheit', but Output does not provide it.  [misc]
+Found 1 error in 1 file (checked 1 source file)
+```
+
+Indeed, after `A | B` logicsponge hands the next term one item `{"ToFahrenheit": {...},
+"Classify": {...}}`, so `Report` would fail with `KeyError` at runtime. Other mistakes caught:
+a wrong field type, a missing key, two branches writing the same key into a merge, two streams
+with the same name, an untyped term.
+
+## Development
+
+```bash
+uv run pytest tests/ -v                                      # plugin test suite (same as CI)
+uv run mypy tests/cases/merge.py --config-file mypy.ini      # type-check one case file
+LOGSPONGE_DEBUG=1 uv run mypy ...                            # plugin debug output
 ```
 
 ## How the plugin works
@@ -206,3 +246,15 @@ Files in [`examples/`](examples) are typed, runnable circuits. The suite type-ch
 must be clean, no markers) and runs them, so the README's demo cannot silently rot. The
 untyped `plain_examples/` are kept as plain logicsponge references and are not checked.
 
+## Roadmap
+
+- [x] Sequential and parallel composition with named streams (product semantics)
+- [x] `Print`, `Stop`, `MergeToSingleStream`
+- [x] Generic terms, explicit and inferred
+- [x] Data-driven test suite, typed runnable examples, report (`reports/main.tex`)
+- [ ] Rules for the other library terms (`AddIndex`, `Rename`, `KeyFilter`, `DataItemFilter`,
+      `Flatten`, `stats.*`) and a typed version of `plain_examples/stats.py`
+- [ ] Diagnostics: show the full received item type in a `note:` on mismatches
+- [ ] Stream names of terms held in variables
+- [ ] Packaging (installable plugin shipping the stub, no `mypy_path` line) and CI (`ruff`,
+      report build)

@@ -1,10 +1,15 @@
 \documentclass{article}
 \usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
 \usepackage{geometry}
 \usepackage{hyperref}
 \usepackage{listings}
 \usepackage{xcolor}
-\usepackage{amsmath} % Added for better math support
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
 
 \geometry{a4paper, margin=1in}
 
@@ -16,188 +21,392 @@
 \definecolor{codeblue}{rgb}{0,0,0.8}
 
 \lstdefinestyle{mystyle}{
-    backgroundcolor=\color{backcolour},   
+    backgroundcolor=\color{backcolour},
     commentstyle=\color{codegreen},
     keywordstyle=\color{codeblue}\bfseries,
     numberstyle=\tiny\color{codegray},
     stringstyle=\color{codepurple},
     basicstyle=\ttfamily\footnotesize,
-    breakatwhitespace=false,         
-    breaklines=true,                 
-    captionpos=b,                    
-    keepspaces=true,                 
-    numbers=left,                    
-    numbersep=5pt,                  
-    showspaces=false,                
+    breakatwhitespace=false,
+    breaklines=true,
+    captionpos=b,
+    keepspaces=true,
+    numbers=left,
+    numbersep=5pt,
+    showspaces=false,
     showstringspaces=false,
-    showtabs=false,                  
+    showtabs=false,
     tabsize=4
 }
 
 \lstset{style=mystyle}
+
+% --- Notation ---
+\newcommand{\rulename}[1]{\;(\textsc{#1})}
+\newcommand{\rec}[1]{\lbrace #1 \rbrace}
+\newcommand{\sig}[3]{#1 : #2 \Rightarrow #3}
+\newcommand{\tin}{\mathrm{in}}
+\newcommand{\ttm}[1]{\mathtt{#1}}
 % -----------------------------------------
 
 \title{Analysis of the logsponge-mypy Project}
 \author{Scientific Report}
 \date{\today}
 
+\setlength{\emergencystretch}{3em}
 \begin{document}
 
 \maketitle
 
 \begin{abstract}
-This report analyses \texttt{logsponge-mypy}, a static analysis plugin developed for the LogicSponge framework. The plugin extends the \texttt{mypy} type checker to validate the composition of data processing streams. By implementing structural subtyping logic, it detects compatibility issues between stream components that are connected via the multiplication operator, ensuring data integrity across dynamic pipelines.
+This report analyses \texttt{logsponge-mypy}, a static analysis plugin for the LogicSponge
+stream-processing framework. The plugin extends the \texttt{mypy} type checker so that the
+composition of stream terms with the sequential operator (\texttt{*}) and the parallel operator
+(\texttt{|}) is checked against the data contracts that each term declares. We give a type
+system for circuits based on maps of named output streams, justify it against the observed
+runtime semantics of LogicSponge, describe its implementation as a \texttt{mypy} plugin,
+argue informally that accepted circuits never read a missing declared key, and present the
+data-driven test suite that validates the implementation.
 \end{abstract}
 
 \section{Introduction}
-The \texttt{logsponge-mypy} project addresses specific challenges in the LogicSponge framework, where data pipelines are constructed by composing ``Terms'' (Sources, Functions, Sinks) using Python's multiplication operator (\texttt{\_\_mul\_\_}).
+In LogicSponge, data pipelines (\emph{circuits}) are built by composing \emph{terms}
+(sources, functions, sinks) with Python operators: \texttt{A * B} feeds the output of
+\texttt{A} into \texttt{B}, and \texttt{A | B} runs \texttt{A} and \texttt{B} side by side on the
+same input. Items flowing through a circuit are dictionaries (\texttt{DataItem}), so standard
+type hints say nothing about which keys a term produces or expects. A producer that does not
+emit the keys required by its consumer is only detected at runtime, often deep inside the
+streaming backend.
 
-Standard Python type hints often fail to capture the complex, structural dependencies between these dynamic components. This limitation can lead to invisible incompatibilities where a producer (Left-Hand Side, LHS) fails to emit the data structure required by a consumer (Right-Hand Side, RHS). The \texttt{logsponge-mypy} plugin aims to mitigate these runtime errors by enforcing static compatibility checks.
+\texttt{logsponge-mypy} moves this check to type-checking time. Each term declares an
+\texttt{Input} and an \texttt{Output} contract as a \texttt{TypedDict}; the plugin intercepts
+\texttt{*} and \texttt{|}, computes the type of every composite circuit and reports
+incompatible compositions.
 
-\section{System Design}
-The system relies on a combination of strict data contracts and structural subtyping to ensure component compatibility.
+\section{Data Contracts}
+The structure of data items is described with \texttt{TypedDict}. Terms declare their contracts
+with class attributes named \texttt{Input} and \texttt{Output}; sources only declare
+\texttt{Output}.
 
-\subsection{Structural Subtyping Principle}
-Unlike nominal inheritance, where compatibility is determined by class hierarchy, this project employs \textbf{structural subtyping}. When two components are composed (e.g., \texttt{Stream A * Stream B}), the plugin performs a two-step validation:
-\begin{enumerate}
-    \item \textbf{Key Existence:} It verifies that the \texttt{Output} schema of the LHS contains all keys required by the \texttt{Input} schema of the RHS.
-    \item \textbf{Type Compatibility:} It checks that the types of the values for these keys in the LHS are subtypes of the expected types in the RHS.
-\end{enumerate}
-
-\subsection{Data Contracts}
-To enable this static analysis, the structure of data payloads is strictly defined using Python's \texttt{TypedDict}. These schemas act as formal contracts for the data flowing through the stream. Components declare their data requirements via class attributes explicitly named \texttt{Input} and \texttt{Output}.
-
-\begin{lstlisting}[language=Python, caption=Defining Data Schemas using TypedDict, frame=single]
+\begin{lstlisting}[language=Python, caption=Data contracts, frame=single]
 from typing import TypedDict
+import logicsponge.core as ls
 
-# Define the structure of the message emitted by the source
 class HelloMsg(TypedDict):
     message: str
 
-# Define the structure of the message expected by the next component
-class WorldMsg(TypedDict):
-    message: str
-\end{lstlisting}
-
-\subsection{Interface and Composition}
-Components are implemented as classes inheriting from \texttt{SourceTerm} (for producers) or \texttt{FunctionTerm} (for processors). The \texttt{Input} and \texttt{Output} attributes link runtime logic to the static definitions.
-
-\begin{lstlisting}[language=Python, caption=Component Definition with Type Annotations, frame=single]
-import logicsponge.core as ls
-
 class Hello(ls.SourceTerm):
-    Output = HelloMsg  # Declares production contract
+    Output = HelloMsg              # what the source produces
 
     def generate(self):
         yield ls.DataItem({"message": "Hello"})
 
 class World(ls.FunctionTerm):
-    Input = HelloMsg   # Declares requirement contract
-    Output = WorldMsg  # Declares production contract
+    Input = HelloMsg               # what the term requires
+    Output = HelloMsg              # what the term produces
 
     def f(self, di: ls.DataItem) -> ls.DataItem:
         return ls.DataItem({"message": di["message"] + " World!"})
+
+stream = Hello() * World()         # checked by the plugin
 \end{lstlisting}
 
-The framework uses the multiplication operator (\texttt{*}) to compose terms. The plugin intercepts this operator to verify compatibility. Formally, if $\Gamma$ represents the typing environment, the composition rule enforced by the plugin is:
+A contract can be written as a class-based or functional \texttt{TypedDict}, an inline
+\texttt{TypedDict(...)}, a nested class, a \texttt{@property} returning \texttt{type[...]}, or be
+inherited from a parent term. \texttt{Input = Any} accepts every item, and
+\texttt{Input = Union[...]} accepts items matching one of the alternatives.
 
-$${\frac {\Gamma \vdash f: \alpha \to \beta \qquad \Gamma \vdash g: \beta \to \gamma }{\Gamma \vdash (f * g): \alpha \to \gamma }}$$
+\section{Runtime Semantics}
+\label{sec:runtime}
+A type system is only useful if it is sound with respect to what the framework actually does.
+We therefore determined the semantics of the operators by running small circuits with
+LogicSponge 0.0.9 (bytewax backend) rather than by reading the API alone.
 
-\begin{lstlisting}[language=Python, caption=Safe Stream Composition, frame=single]
-def main() -> None:
-    # The plugin validates this chain at type-checking time:
-    # Hello (outputs HelloMsg) -> World (requires HelloMsg)
-    stream = Hello() * World()
-    
-    # Incompatible types raise a "Stream mismatch" error here.
-\end{lstlisting}
+Table~\ref{tab:runtime} summarises the observations; each one was obtained from a dedicated
+circuit and is reflected in a typing rule of Section~\ref{sec:types}.
+
+\begin{table}[h]
+\centering
+\small
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{3.6cm}@{}}
+\toprule
+\textbf{Fact} & \textbf{Observation} & \textbf{Typing consequence} \\
+\midrule
+F1 Stream names &
+Every term owns one output stream named by \texttt{name=} if given, else by its class name.
+\texttt{A * B} exposes the stream of \texttt{B}. &
+Signatures carry a map of named streams $M$. \\
+F2 Product &
+\texttt{A | B} broadcasts its input to both branches; the next term receives \emph{one} item
+\texttt{\{"A": \{...\}, "B": \{...\}\}}. \texttt{(A | B) | C} yields three streams. &
+$\tin(M)$ is the product keyed by name (\textsc{Par}, \textsc{Seq}). \\
+F3 Duplicate names &
+\texttt{A() | A()} raises \texttt{ValueError} when the circuit is built. &
+$\mathrm{dom}(M) \cap \mathrm{dom}(N) = \emptyset$ in \textsc{Par}. \\
+F4 Inner join &
+Branch outputs are paired by source index. A filter dropping odd items in one branch yields
+products only for even indices; with sources of lengths 6 and 2, two items are emitted. &
+All product fields are required. Cardinality is not typed. \\
+F5 Multi-input terms &
+After \texttt{A | B}, \texttt{Print} receives the product and forwards it as one stream named
+\texttt{Print}. &
+\textsc{Print} maps $M$ to $\rec{n_{\mathtt{Print}} : \tin(M)}$. \\
+F6 Merge &
+\texttt{MergeToSingleStream(combine=True)} flattens nested records; on a key collision the
+right-most branch silently wins. Otherwise it forwards the item. &
+\textsc{Merge} uses $\oplus$ and rejects overlapping keys. \\
+\bottomrule
+\end{tabularx}
+\caption{Runtime behaviour of LogicSponge 0.0.9 (bytewax backend), observed experimentally.}
+\label{tab:runtime}
+\end{table}
+
+Fact F2 invalidates the intuitive rule $(f \mid g) : a \to b + c$, where the next term would
+receive \emph{either} a $b$ \emph{or} a $c$. An earlier version of the plugin implemented this
+sum semantics and accepted \texttt{Source() * (Double() | Negate()) * Double()}, which type-checks
+under the sum rule but raises \texttt{KeyError} at runtime because \texttt{Double} receives
+\texttt{\{"Double": ..., "Negate": ...\}}.
+
+\section{Type System}
+\label{sec:types}
+
+\subsection{Judgements}
+A circuit is typed $\sig{X}{\alpha}{M}$: it reads items of record type $\alpha$ and produces the
+output streams $M$, a finite map from stream names to record types,
+$M = \rec{n_1 : \tau_1, \dots, n_k : \tau_k}$. Records are \texttt{TypedDict}s; $\mathbf{1}$ is
+the input of a source (no input) and $\top$ is \texttt{Any}. The item received by the next term is
+\[
+\tin(M) =
+\begin{cases}
+\tau & \text{if } M = \rec{n : \tau},\\
+\rec{n_1 : \tau_1, \dots, n_k : \tau_k} & \text{if } k > 1 \text{ (the product, keyed by stream name).}
+\end{cases}
+\]
+Because synchronisation is an inner join (fact F4), all keys of the product are
+required.
+
+\subsection{Terms}
+For a term class $T$ with stream name $n_T$:
+\[
+\frac{\ttm{Input}(T) = \sigma \qquad \ttm{Output}(T) = \tau}{\sig{T()}{\sigma}{\rec{n_T : \tau}}}\rulename{Term}
+\qquad\qquad
+\frac{T <: \ttm{SourceTerm} \qquad \ttm{Output}(T) = \tau}{\sig{T()}{\mathbf{1}}{\rec{n_T : \tau}}}\rulename{Src}
+\]
+A missing contract is an error, unless the project sets
+\texttt{allow\_untyped\_streams = true}, in which case it is $\top$.
+
+\subsection{Structural subtyping}
+\[
+\frac{\forall k \in \mathrm{dom}(\sigma).\;\; k \in \mathrm{dom}(\tau) \;\wedge\; \tau(k) <: \sigma(k)}{\tau <: \sigma}\rulename{Sub-Rec}
+\]
+\[
+\frac{}{\tau <: \top}\rulename{Sub-Top}
+\qquad\qquad
+\frac{\tau <: \sigma_i}{\tau <: \sigma_1 \cup \dots \cup \sigma_n}\rulename{Sub-Union}
+\]
+This is width and depth subtyping on records, applied recursively so that it also covers
+products. Fields that are not records are compared with \texttt{mypy}'s own subtyping (so
+\texttt{int} $<:$ \texttt{float}).
+
+\subsection{Composition}
+\[
+\frac{\sig{X}{\alpha}{M} \qquad \sig{Y}{\beta}{N} \qquad \tin(M) <: \beta \qquad \beta \neq \mathbf{1}}{\sig{X * Y}{\alpha}{N}}\rulename{Seq}
+\]
+\[
+\frac{\sig{X}{\alpha}{M} \qquad \sig{Y}{\beta}{N} \qquad \mathrm{dom}(M) \cap \mathrm{dom}(N) = \emptyset}{\sig{X \mid Y}{\alpha \wedge \beta}{M \cup N}}\rulename{Par}
+\]
+In \textsc{Seq}, $Y$ may itself be a composite, which keeps its own input $\beta$:
+\texttt{Src * (A * SA | B * SB)} checks the source against the inputs of \texttt{A} and
+\texttt{B}. In \textsc{Par}, both branches receive the same items, so the input is the meet
+$\alpha \wedge \beta$ (a record satisfying both inputs; incompatible field types are an error),
+and the side condition rules out the duplicate names of fact F3.
+
+\subsection{Library terms}
+\[
+\frac{\sig{X}{\alpha}{M}}{\sig{X * \ttm{Print}()}{\alpha}{\rec{n_{\ttm{Print}} : \tin(M)}}}\rulename{Print}
+\qquad
+\frac{\sig{X}{\alpha}{M}}{\sig{X * \ttm{Stop}()}{\alpha}{\emptyset}}\rulename{Stop}
+\]
+\[
+\frac{\sig{X}{\alpha}{M} \qquad \tin(M) = \rec{n_1 : \tau_1, \dots, n_k : \tau_k} \qquad \mathrm{dom}(\tau_i) \cap \mathrm{dom}(\tau_j) = \emptyset \ (i \neq j)}{\sig{X * \ttm{MergeToSingleStream}(\ttm{combine{=}True})}{\alpha}{\rec{n_{\ttm{M}} : \tau_1 \oplus \dots \oplus \tau_k}}}\rulename{Merge}
+\]
+where $\oplus$ is record concatenation. \textsc{Merge} applies when the fields of the received
+item are records (a product); otherwise, and without \texttt{combine}, the merge forwards
+$\tin(M)$ unchanged. Overlapping keys are rejected rather than modelling the runtime's silent
+overwrite. Nothing may follow \texttt{Stop}.
+
+\subsection{Generic terms}
+A term may be parameterised by type variables, e.g.\ \texttt{XtoY\_Gen[T]} with
+\texttt{Input} $= \rec{x : T}$ and \texttt{Output} $= \rec{y : T}$. Explicit instantiation
+substitutes the arguments, and without arguments the variables are inferred from the item the
+term receives:
+\[
+\frac{\sig{T[X]}{\sigma[X]}{\rec{n_T : \tau[X]}}}{\sig{T[\rho]()}{\sigma[X := \rho]}{\rec{n_T : \tau[X := \rho]}}}\rulename{Inst}
+\]
+\[
+\frac{\sig{X}{\alpha}{M} \qquad \sig{T[X]}{\sigma[X]}{N} \qquad \theta = \mathrm{unify}(\tin(M), \sigma[X]) \qquad \tin(M) <: \sigma\theta}{\sig{X * T()}{\alpha}{N\theta}}\rulename{Seq-Gen}
+\]
+$\mathrm{unify}$ walks the required record and binds each variable to the provided field type
+at its first occurrence; variables left unbound are mapped to $\top$. In \textsc{Par}, a generic
+branch is instantiated from the concrete input of the other branch, which both receive.
+
+\subsection{Soundness (informal)}
+\label{sec:soundness}
+\paragraph{Claim.} Let a circuit be accepted by the plugin. Under assumptions A1--A5 below, every
+item delivered at runtime to a term $T$ with $\tt{Input}(T) = \sigma$ contains every key of
+$\sigma$, with a value whose type is the declared one. In particular, reading a declared key
+(\texttt{di["k"]}) never raises \texttt{KeyError}.
+
+\paragraph{Assumptions.}
+\begin{itemize}
+  \item[A1] \emph{Contracts are honoured.} Each term's \texttt{f} / \texttt{generate} returns
+  items matching its \texttt{Output}. The plugin checks compositions, not term bodies.
+  \item[A2] \emph{Inner-join synchronisation} (fact F4), as observed with LogicSponge 0.0.9.
+  \item[A3] \emph{Static names are runtime names}: every stream name comes from a literal
+  \texttt{name=} or the class name (not from a variable or a positional argument).
+  \item[A4] \emph{No in-place mutation} of received items (depth subtyping is covariant).
+  \item[A5] \emph{No} $\top$ on the path: no \texttt{Any} contract and
+  \texttt{allow\_untyped\_streams = false}.
+\end{itemize}
+
+\paragraph{Argument.} By induction on the structure of the circuit, with the invariant
+``if $\sig{X}{\alpha}{M}$ and $X$ receives items of a subtype of $\alpha$, every stream $n$ of
+$X$ carries items of type $M(n)$''. \textsc{Term}/\textsc{Src} hold by A1. For \textsc{Seq}, the
+item received by $Y$ is exactly $\tin(M)$: the single record for one stream, the product keyed
+by stream names otherwise (F2, F5), whose fields are all present by A2 and whose keys are the
+static names by A3; the premise $\tin(M) <: \beta$ and the fact that width and depth subtyping
+preserve key presence and field types (A4) give the invariant for $Y$. For \textsc{Par}, both
+branches receive the same items, which satisfy $\alpha \wedge \beta$ and hence each input; the
+disjointness premise matches F3, so no stream is overwritten. \textsc{Merge} concatenates records
+with disjoint keys, so no field is overwritten (F6). \textsc{Print} forwards its item (F5);
+\textsc{Stop} produces nothing. For generic terms, the check is performed on the instantiated
+contract $\sigma\theta$, so the argument is unchanged.
+
+\paragraph{Not claimed.} The types say nothing about \emph{how many} items flow (F4 can drop
+items), nor about terms or library functions without a rule, which are rejected or typed $\top$.
 
 \section{Technical Implementation}
-The tool is implemented as a class named \texttt{StreamPlugin}, which inherits from \texttt{mypy.plugin.Plugin}.
+The plugin is the class \texttt{StreamPlugin} in \texttt{mypy\_pkg/plugin.py}, registered in
+\texttt{mypy.ini}.
 
-\subsection{Plugin Architecture}
-The plugin registers a specific \textbf{method hook} for the \texttt{\_\_mul\_\_} method, allowing it to intercept and analyze stream composition operations specifically. To enforce logical validity, the plugin categorizes components into three behaviors:
-\begin{itemize}
-    \item \textbf{Source:} Generators which cannot be on the RHS of a composition.
-    \item \textbf{Identity:} Components (e.g., \texttt{Print}) that pass input types through unmodified.
-    \item \textbf{Sink:} Terminal components (e.g., \texttt{Stop}) that accept any input.
-\end{itemize}
+\paragraph{Hooks.} \texttt{get\_method\_hook} intercepts \texttt{\_\_mul\_\_} and
+\texttt{\_\_or\_\_} on every subclass of
+\texttt{logicsponge.core.\allowbreak logicsponge.Term}. The class is
+looked up through its MRO, because \texttt{mypy} names the hook after the \emph{receiver's} class
+(\texttt{mymodule.\allowbreak Source.\allowbreak \_\_mul\_\_}), not after the library class that defines the operator.
+An earlier version filtered on the \texttt{logicsponge.} prefix and therefore never checked
+compositions whose left operand was a user-defined term.
 
-\subsection{AST Traversal}
-The implementation involves manual inspection of the Abstract Syntax Tree (AST). The plugin attempts to resolve \texttt{Input} and \texttt{Output} attributes by traversing the Method Resolution Order (MRO), handling definitions via variable assignments, type aliases, and decorators.
+\paragraph{Carrier type.} The signature $\alpha \Rightarrow M$ of a composite is stored in its
+static type: the plugin returns \texttt{logsponge\_circuit.\allowbreak Circuit[In, Out]}, declared in the stub
+\texttt{mypy\_pkg/stubs/logsponge\_circuit.pyi} as a generic subclass of \texttt{SequentialTerm},
+where \texttt{In} is $\alpha$ (\texttt{None} for $\mathbf{1}$) and \texttt{Out} is a synthesised
+\texttt{TypedDict} encoding $M$. Subclassing \texttt{Term} makes further operators reach the plugin,
+and \texttt{reveal\_type} shows the signature to the user. The stub directory is added with
+\texttt{mypy\_path} in \texttt{mypy.ini} (the plugin cannot add it itself, since search paths are
+computed before plugins are loaded) and imported into every module through
+\texttt{get\_additional\_deps}.
+
+\paragraph{Signatures and checks.} \texttt{signature} returns $(\alpha, M)$ for an operand: the
+type arguments of a \texttt{Circuit}, or the contracts of a single term, resolved through the MRO
+from assignments, aliases, nested classes and properties. \texttt{check\_sub} implements the
+subtyping rules recursively and reports the first missing key or mismatching field, with its
+dotted path. A violated rule is reported at the composition, and the result is typed
+\texttt{Any} so that a single mistake does not cascade.
+
+\paragraph{Generics.} For a generic term, \texttt{signature} substitutes the explicit type
+arguments (\texttt{expand\_type}); arguments that \texttt{mypy} could not determine
+(\texttt{XtoY\_Gen()} is \texttt{XtoY\_Gen[Never]}) are left free. \texttt{instantiate} then
+solves them against the received item (\texttt{unify}) and erases the remaining ones to
+\texttt{Any} (\texttt{erase\_typevars}).
+
+\paragraph{Names.} The stream name is read from a literal \texttt{name="..."} argument in the
+constructor call, otherwise the class name. A non-literal name is an error. Likewise
+\texttt{combine=} must be a literal boolean.
 
 \section{Testing and Validation}
-To ensure the reliability of the static analysis plugin, the project implements a rigorous testing strategy that validates the plugin's behavior within the actual \texttt{mypy} execution environment.
 
-\subsection{Continuous Integration Pipeline}
-The project leverages GitHub Actions for Continuous Integration (CI). The pipeline is designed for high reproducibility and performance using \texttt{uv}, a modern Python package manager.
+\subsection{Data-driven test cases}
+Each file in \texttt{tests/cases/} documents one feature (sequential composition, structural
+subtyping, contract syntax, library terms, parallel composition, composite branches, merge,
+generics) with an \emph{accepted} part, which must type-check cleanly, and a \emph{rejected}
+part, where every line carries the error that \texttt{mypy} must report:
 
-\begin{itemize}
-    \item \textbf{Environment Determinism:} The CI workflow explicitly installs dependencies using the \texttt{uv sync --frozen} command. This ensures that the test environment is an exact replica of the development environment defined in \texttt{uv.lock}, preventing regression due to dependency updates.
-    \item \textbf{Automated Triggers:} The validation suite executes automatically on every code push and pull request, providing immediate feedback on plugin stability.
-\end{itemize}
-
-\subsection{Integration Testing Strategy}
-Unlike standard unit tests that might mock internal components, the test suite employs \textbf{Black-Box Integration Testing}. The test runner (\texttt{tests/test\_plugin.py}) executes the full \texttt{mypy} process against a set of predefined fixture files.
-
-This approach is critical for a compiler plugin, as it verifies the interaction between the plugin hooks, the \texttt{mypy} AST (Abstract Syntax Tree), and the error reporting system.
-
-\begin{lstlisting}[language=Python, caption=Integration Test Harness using Subprocess, frame=single]
-def run_mypy(file_name):
-    """Runs mypy on a specific file and captures output."""
-    file_path = os.path.join(TYPED_DATA_DIR, file_name)
-    config_path = os.path.join(BASE_DIR, "mypy.ini")
-    
-    # Executes mypy as a separate process
-    result = subprocess.run(
-        ["mypy", file_path, "--config-file", config_path],
-        capture_output=True,
-        text=True
-    )
-    return result.returncode, result.stdout, result.stderr
+\begin{lstlisting}[language=Python, caption=Inline expectations in a test case, frame=single]
+ok  = Source() * (Double() | Negate()) * SumPair()
+bad = Source() * (Double() | Negate()) * Double()  # E: Input expects key 'value'
+reveal_type(ok)  # N: Revealed type is "logsponge_circuit.Circuit[
 \end{lstlisting}
 
-\subsection{Test Case Categories}
-The system defines two primary categories of test fixtures to validate the structural subtyping logic:
+The runner \texttt{tests/test\_plugin.py} discovers the files, runs \texttt{mypy} in-process
+(\texttt{mypy.api.run}) with the project configuration, and compares the output in both
+directions: every \texttt{\# E:} / \texttt{\# N:} marker must be matched on its line, and any
+unannounced error fails the test. A header \texttt{\# xfail: <reason>} marks a known limitation as
+a strict expected failure, so the test turns red as soon as the feature starts working. The
+README lists every feature with its case file and status. Typed, runnable examples in
+\texttt{examples/} are also type-checked (they must be clean) and executed.
 
+\subsection{Runtime validation}
+Static tests alone cannot show soundness, so the accepted parallel and merge circuits were also
+executed and their outputs compared with the types, and the rejected ones were checked to fail
+or lose data at runtime (\texttt{KeyError}, silent overwrite on key collision). This is how the
+product semantics of Section~\ref{sec:runtime} was found.
+
+\subsection{Continuous integration}
+GitHub Actions installs the exact dependency set with \texttt{uv sync -{}-frozen} and runs
+\texttt{pytest} on every push and pull request.
+
+\section{Discussion}
+
+\subsection{Limitations}
+\begin{itemize}
+  \item \textbf{First-order generic inference.} Type variables are solved by matching the
+  received item against the contract, not by constraint solving: bounds and constraints of a
+  \texttt{TypeVar} are ignored, and a variable occurring several times is bound to the first
+  provided type rather than to their join.
+  \item \textbf{Literal names only.} Stream names are read from a literal \texttt{name="..."} or
+  the class name. A term stored in a variable (\texttt{a = A(name="x"); a * b}) is named after
+  its class, and positional names (e.g.\ \texttt{DataItemFilter(fn)}, whose stream is named
+  \texttt{str(fn)}) are not recognised; a non-literal \texttt{name=} is rejected.
+  \item \textbf{Untyped join cardinality.} Types describe the shape of items, not their number:
+  the inner join of parallel branches (F4) silently drops items that do not line up.
+  \item \textbf{Partial library coverage.} Only \texttt{Print}, \texttt{Stop} and
+  \texttt{MergeToSingleStream} have rules; other library terms (\texttt{AddIndex},
+  \texttt{Flatten}, \texttt{KeyFilter}, \texttt{DataItemFilter}, \texttt{stats.*}, \dots) are
+  treated as untyped, so circuits using them are rejected unless
+  \texttt{allow\_untyped\_streams} is set.
+  \item \textbf{Variance.} Depth subtyping is covariant, which \texttt{mypy} forbids for mutable
+  \texttt{TypedDict}s (assumption A4); \texttt{NotRequired} keys are treated as required.
+\end{itemize}
+
+\subsection{Findings about LogicSponge}
+\begin{itemize}
+  \item \textbf{\texttt{DataItemFilter(fn)} does not filter.} In LogicSponge 0.0.9, passing the
+  predicate positionally only sets the stream name to \texttt{str(fn)}: with a lambda and with a
+  fully annotated function, odd items still passed a filter keeping even ones. Only the keyword
+  form \texttt{DataItemFilter(data\_item\_filter=fn)} filters. The statistics example in
+  \texttt{plain\_examples/stats.py} uses the positional form, so its p-value filter is a no-op.
+  \item \textbf{Silent overwrite in merges.} \texttt{MergeToSingleStream(combine=True)} discards
+  a field when two branches produce the same key (F6); the plugin turns this into a type error.
+  \item \textbf{Silent drops in joins.} Unaligned branch outputs are discarded without warning
+  (F4).
+\end{itemize}
+
+\subsection{Future work}
 \begin{enumerate}
-    \item \textbf{Compliance Tests (Positive):} 
-    Files such as \texttt{hw1.py} and \texttt{hw2.py} contain valid stream compositions. The test suite asserts that the plugin permits these constructions (Exit Code 0) without raising false positive errors. This includes scenarios with mixed types and unannotated components, verifying the plugin's fallback mechanisms.
-    
-    \item \textbf{Rejection Tests (Negative):}
-    The file \texttt{hw4.py} contains intentionally flawed compositions (e.g., missing keys or incompatible types). The test suite asserts that:
-    \begin{itemize}
-        \item The type checker identifies the error (Non-zero Exit Code).
-        \item The specific error message "Stream mismatch" is present in the standard output.
-    \end{itemize}
+  \item \textbf{Library coverage.} Rules for \texttt{AddIndex}
+  ($\tau \Rightarrow \tau \oplus \rec{index : int}$), \texttt{Rename}, \texttt{KeyFilter}
+  (projection), \texttt{DataItemFilter}/\texttt{Delay}/\texttt{Id} (identity on types),
+  \texttt{Flatten}, and declared outputs for \texttt{stats.*}; then a typed version of the
+  statistics example.
+  \item \textbf{Diagnostics.} Attach a \texttt{note:} with the full received item type to a
+  mismatch, especially after \texttt{|}, where the product shape is easy to overlook.
+  \item \textbf{Names held in variables.} Track literal names through assignments, or carry the
+  stream name in the term's type.
+  \item \textbf{Packaging and CI.} Distribute the plugin as an installable package that ships
+  the carrier stub \texttt{logsponge\_circuit}, so that the \texttt{mypy\_path} line is no
+  longer needed, and add \texttt{ruff} and a report build to CI.
 \end{enumerate}
-
-\begin{lstlisting}[language=Python, caption=Validating Error Detection, frame=single]
-def test_generics_mismatch_fails():
-    """
-    Ensures that invalid compositions trigger the specific plugin error.
-    """
-    exit_code, stdout, stderr = run_mypy("hw4.py")
-    
-    assert exit_code != 0, "Mypy should have failed on invalid stream."
-    assert "Stream mismatch" in stdout, "Plugin failed to report specific mismatch error."
-\end{lstlisting}
-
-\section{Discussion and Limitations}
-While effective, the current implementation has identifiable limitations:
-\begin{itemize}
-    \item \textbf{Generics Support:} There are indications of ongoing work to support generic types (e.g., \texttt{XtoY\_Gen[T]}), but the functionality appears to be primarily used for detecting mismatches in the current test suite.
-    \item \textbf{Attribute Resolution Complexity:} The static resolution of Python attributes is complex, requiring the plugin to explicitly handle multiple edge cases such as inherited attributes and decorated classes.
-\end{itemize}
-
-
-\section{TO ADD}
-
-\subsection{Parallel Composition Rules}
-The framework also supports parallel composition using the pipe operator (\texttt{|}), which allows multiple branches to process the same input. The following inference rules formalize this behavior:
-
-$$\frac{f : a \to b \quad g : a \to c}{(f \mid g) : a \to b + c}$$
-
-$$\frac{f : a \to b \quad g : a \to b \quad h : b \to c}{(f \mid g) * h : a \to c}$$
 
 \end{document}
